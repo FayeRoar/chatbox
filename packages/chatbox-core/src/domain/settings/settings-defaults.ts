@@ -39,7 +39,10 @@ export function createDefaultSettings(): Settings {
     fontSize: 14,
     spellCheck: true,
     defaultPrompt: DEFAULT_SYSTEM_PROMPT,
-    allowReportingAndTracking: true,
+    // Enterprise build: telemetry and upstream auto-update are OFF by default.
+    // Users may opt in via Settings; the update feed itself must be configured
+    // through CHATBOX_UPDATE_FEED_URLS (see src/main/app-updater.ts).
+    allowReportingAndTracking: false,
     hasExpiredLicense: false,
     chatboxAIDesktopPromptDismissed: false,
     enableMarkdownRendering: true,
@@ -54,7 +57,7 @@ export function createDefaultSettings(): Settings {
     compactionThreshold: 0.75,
     pauseOnToolCallLimit: true,
     autoLaunch: false,
-    autoUpdate: true,
+    autoUpdate: false,
     betaUpdate: false,
     defaultEmbeddingModel: undefined,
     defaultRerankModel: undefined,

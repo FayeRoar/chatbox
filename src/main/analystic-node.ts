@@ -29,6 +29,11 @@ function getAnalyticsOperatingSystem(params: AnalyticsEventParams): string {
 }
 
 export async function event(name: string, params: AnalyticsEventParams = {}) {
+  // Enterprise build: telemetry is hard-gated by the user-facing reporting
+  // setting, which defaults to OFF (see settings-defaults.ts).
+  if (!store.getSettings()?.allowReportingAndTracking) {
+    return
+  }
   const clientId = store.getConfig().uuid
   const res = await ofetch(
     `https://www.google-analytics.com/mp/collect?measurement_id=${GOOGLE_ANALYTICS_MEASUREMENT_ID}&api_secret=${api_secret}`,

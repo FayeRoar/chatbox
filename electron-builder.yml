@@ -1,5 +1,5 @@
-productName: Chatbox
-appId: xyz.chatboxapp.app
+productName: Chatbox Enterprise
+appId: com.enterprise.chatbox
 # Match packages/chatbox-i18n/src/languages.ts using Windows/Linux locale filenames.
 electronLanguages:
   - en-US
@@ -116,9 +116,10 @@ directories:
 extraResources:
   - ./assets/**
 
-publish:
-  - provider: s3
-    bucket: chatbox
-    endpoint: https://208624959c9d215edea0720162a740c1.r2.cloudflarestorage.com
-    path: /releases
-    channel: ${env.UPDATE_CHANNEL}
+# Enterprise distribution: publish to your internal update server instead.
+# Set UPDATE_CHANNEL and point the endpoint at your internal artifact storage,
+# then uncomment. The in-app updater reads CHATBOX_UPDATE_FEED_URLS at runtime.
+# publish:
+#   - provider: generic
+#     url: [INTERNAL_RELEASES_URL]
+#     channel: ${env.UPDATE_CHANNEL}

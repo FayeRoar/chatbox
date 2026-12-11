@@ -10,6 +10,7 @@ import { router } from '@/router'
 import { UpdateSection } from '@/routes/about'
 import iconPNG from '@/static/icon.png'
 import { useLanguage, useSettingsStore } from '@/stores/settingsStore'
+import { BRAND_NAME } from '@shared/brand'
 
 export const Route = createFileRoute('/settings/about')({
   component: RouteComponent,
@@ -33,14 +34,14 @@ export function RouteComponent() {
           label={
             <Flex align="center" gap="sm">
               <Image src={iconPNG} w={32} h={32} radius="md" />
-              <span>Chatbox{hasVersion ? ` ${version.version}` : ''}</span>
+              <span>{`${BRAND_NAME}${hasVersion ? ` ${version.version}` : ''}`}</span>
             </Flex>
           }
           control={<UpdateSection language={language} needCheckUpdate={version.needCheckUpdate} />}
         />
         <SettingRow
           id="about-chatbox"
-          label={t('About Chatbox')}
+          label={t('About')}
           control={
             <Button
               // The app router, not the settings one: settings can be open as an overlay whose

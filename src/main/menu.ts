@@ -1,4 +1,5 @@
 import { app, type BrowserWindow, Menu, type MenuItemConstructorOptions, shell } from 'electron'
+import { BRAND_NAME, SUPPORT_URL, isPlaceholderUrl } from '../shared/brand'
 import Locale from './locales'
 
 interface DarwinMenuItemConstructorOptions extends MenuItemConstructorOptions {
@@ -78,17 +79,17 @@ export default class MenuBuilder {
 
   buildDarwinTemplate(): MenuItemConstructorOptions[] {
     const subMenuAbout: DarwinMenuItemConstructorOptions = {
-      label: 'Chatbox',
+      label: BRAND_NAME,
       submenu: [
         {
-          label: 'About Chatbox',
+          label: `About ${BRAND_NAME}`,
           selector: 'orderFrontStandardAboutPanel:',
         },
         { type: 'separator' },
         { label: 'Services', submenu: [] },
         { type: 'separator' },
         {
-          label: 'Hide Chatbox',
+          label: `Hide ${BRAND_NAME}`,
           accelerator: 'Command+H',
           selector: 'hide:',
         },
@@ -218,27 +219,12 @@ export default class MenuBuilder {
       label: 'Help',
       submenu: [
         {
-          label: 'Learn More',
+          label: 'Enterprise Support',
+          enabled: !isPlaceholderUrl(SUPPORT_URL),
           click() {
-            shell.openExternal('https://chatboxai.app')
-          },
-        },
-        {
-          label: 'Github Repo',
-          click() {
-            shell.openExternal('https://github.com/chatboxai/chatbox')
-          },
-        },
-        // {
-        //   label: 'Community Discussions',
-        //   click() {
-        //     shell.openExternal('https://www.electronjs.org/community');
-        //   },
-        // },
-        {
-          label: 'Search Issues',
-          click() {
-            shell.openExternal('https://github.com/chatboxai/chatbox/issues?q=is%3Aissue')
+            if (!isPlaceholderUrl(SUPPORT_URL)) {
+              shell.openExternal(SUPPORT_URL)
+            }
           },
         },
       ],
@@ -309,27 +295,12 @@ export default class MenuBuilder {
         label: 'Help',
         submenu: [
           {
-            label: 'Learn More',
+            label: 'Enterprise Support',
+            enabled: !isPlaceholderUrl(SUPPORT_URL),
             click() {
-              shell.openExternal('https://chatboxai.app')
-            },
-          },
-          {
-            label: 'Github Repo',
-            click() {
-              shell.openExternal('https://github.com/chatboxai/chatbox')
-            },
-          },
-          // {
-          //   label: 'Community Discussions',
-          //   click() {
-          //     shell.openExternal('https://www.electronjs.org/community');
-          //   },
-          // },
-          {
-            label: 'Search Issues',
-            click() {
-              shell.openExternal('https://github.com/chatboxai/chatbox/issues?q=is%3Aissue')
+              if (!isPlaceholderUrl(SUPPORT_URL)) {
+                shell.openExternal(SUPPORT_URL)
+              }
             },
           },
         ],

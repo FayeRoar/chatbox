@@ -100,13 +100,17 @@ export class AppUpdater {
 
     this.isChecking = true
     try {
-      const feedUrls = [
-        'https://chatboxai.app/api/auto_upgrade',
-        'https://api.chatboxai.app/api/auto_upgrade',
-        'https://api.ai-chatbox.com/api/auto_upgrade',
-        'https://api.chatboxapp.xyz/api/auto_upgrade',
-        'https://api.chatboxai.com/api/auto_upgrade',
-      ]
+      // Enterprise build: no hardcoded upstream feed. Point CHATBOX_UPDATE_FEED_URLS
+      // (comma-separated) at your internal artifact server to enable updates.
+      const feedUrls = (process.env.CHATBOX_UPDATE_FEED_URLS || '')
+        .split(',')
+        .map((url) => url.trim())
+        .filter(Boolean)
+
+      if (feedUrls.length === 0) {
+        log.info('auto_updater: no update feed configured (CHATBOX_UPDATE_FEED_URLS unset), skipping check')
+        return null
+      }
 
       const settings = getSettings()
       autoUpdater.channel = settings.betaUpdate ? 'beta' : 'latest'

@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { getConfigMock, getVersionMock, ofetchMock } = vi.hoisted(() => ({
+const { getConfigMock, getSettingsMock, getVersionMock, ofetchMock } = vi.hoisted(() => ({
   getConfigMock: vi.fn(),
+  getSettingsMock: vi.fn(),
   getVersionMock: vi.fn(),
   ofetchMock: vi.fn(),
 }))
@@ -16,6 +17,7 @@ vi.mock('ofetch', () => ({
 }))
 vi.mock('./store-node', () => ({
   getConfig: getConfigMock,
+  getSettings: getSettingsMock,
 }))
 
 import { event } from './analystic-node'
@@ -29,11 +31,21 @@ const osByPlatform: Record<string, string> = {
 describe('main-process analytics', () => {
   beforeEach(() => {
     getConfigMock.mockReset()
+    getSettingsMock.mockReset()
     getVersionMock.mockReset()
     ofetchMock.mockReset()
     getConfigMock.mockReturnValue({ uuid: 'installation-uuid' })
+    getSettingsMock.mockReturnValue({ allowReportingAndTracking: true })
     getVersionMock.mockReturnValue('1.2.3')
     ofetchMock.mockResolvedValue(undefined)
+  })
+
+  it('drops events when reporting is disabled (enterprise default)', async () => {
+    getSettingsMock.mockReturnValue({ allowReportingAndTracking: false })
+
+    await event('app_open', { session_id: 123 })
+
+    expect(ofetchMock).not.toHaveBeenCalled()
   })
 
   it('uses the desktop operating system as the default analytics platform', async () => {
