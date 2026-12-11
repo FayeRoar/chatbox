@@ -2,7 +2,7 @@ import { AbortController as ReactNativeAbortController, AbortSignal as ReactNati
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BlobStoragePort, ImageGenerationStoragePort } from '../../ports'
 import type { ImageGeneration } from '../../types'
-import { ImageGenerationService } from './ImageGenerationService'
+import { canResumeImageGeneration, ImageGenerationService } from './ImageGenerationService'
 import type { GenerateImageParams, ImageGenerationServiceOptions, ImageGenerationTaskResponse } from './types'
 
 function deferred<T>() {
@@ -253,6 +253,34 @@ describe('ImageGenerationService', () => {
     await rejected
     expect([...f.records.values()][0]).toMatchObject({ status: 'error', error: 'Image generation was cancelled.' })
     expect(f.submit).not.toHaveBeenCalled()
+  })
+
+  it.each(['cancel', 'background', 'delete'] as const)(
+    'does not submit when %s occurs while preparing a reference image',
+    async (reason) => {
+      const prepared = deferred<string>()
+      const prepareReferenceImage = vi.fn(() => prepared.promise)
+      const f = fixture({ prepareReferenceImage })
+      const handle = await f.service.start({ ...params, referenceImages: ['data:image/bmp;base64,Qk0='] })
+      await vi.waitFor(() => expect(prepareReferenceImage).toHaveBeenCalledOnce(), { timeout: 300 })
+      if (reason === 'cancel') void f.service.cancel()
+      if (reason === 'background') f.service.setForeground(false)
+      const deletion = reason === 'delete' ? f.service.deleteRecord(handle.recordId) : undefined
+      prepared.resolve('data:image/png;base64,cG5n')
+      await handle.completion
+      await deletion
+      expect(f.submit).not.toHaveBeenCalled()
+      if (reason === 'delete') expect(f.records.has(handle.recordId)).toBe(false)
+      else expect(f.records.get(handle.recordId)?.status).toBe('error')
+    }
+  )
+
+  it('submits a prepared reference image through the shared generation path', async () => {
+    const f = fixture({ prepareReferenceImage: async () => 'data:image/png;base64,cG5n' })
+    await (await f.service.start({ ...params, referenceImages: ['data:image/bmp;base64,Qk0='] })).completion
+    expect(f.submit).toHaveBeenCalledWith(
+      expect.objectContaining({ images: [{ image_url: 'data:image/png;base64,cG5n' }] })
+    )
   })
 
   it('saves a late submission ID after Stop and resumes by GET without another POST', async () => {
@@ -810,5 +838,161 @@ describe('ImageGenerationService', () => {
     f.storage.update.mockImplementation(update)
     await expect((await f.service.start(params)).completion).resolves.toMatchObject({ status: 'done' })
     expect(f.submit).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('image billing consent before persistence', () => {
+  it('uses the current caller for retry authorization while retaining CLI provenance', async () => {
+    const authorizeRequest = vi.fn().mockResolvedValue(undefined)
+    const f = fixture({ authorizeRequest })
+    const source = { type: 'chatbox_cli' as const, sessionId: 'session', toolCallId: 'tool' }
+    const old = await existing(f, { source })
+    await (await f.service.retry(old.id, { interactive: true })).completion
+    expect(authorizeRequest).toHaveBeenLastCalledWith(old, expect.anything(), true)
+    expect(f.records.get(old.id)?.source).toEqual(source)
+    await (await f.service.retry(old.id)).completion
+    expect(authorizeRequest).toHaveBeenLastCalledWith(expect.objectContaining({ source }), expect.anything(), false)
+    await (await f.service.start(params, { interactive: true })).completion
+    expect(authorizeRequest).toHaveBeenLastCalledWith(params, expect.anything(), true)
+  })
+
+  it.each(['user', 'background'] as const)(
+    'preserves the insufficient-points record when %s stops authorization',
+    async (reason) => {
+      const authorizeRequest = vi.fn(
+        (_params, signal: AbortSignal) =>
+          new Promise<void>((_resolve, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => reject(Object.assign(new Error('cancelled'), { name: 'AbortError' })),
+              { once: true }
+            )
+          })
+      )
+      const f = fixture({ authorizeRequest })
+      const old = await existing(f, { error: 'insufficient points', errorCode: 20049, errorItemUuid: 'original-item' })
+      const retry = f.service.retry(old.id, { interactive: true })
+      const rejection = expect(retry).rejects.toMatchObject({ name: 'AbortError' })
+      await vi.waitFor(() => expect(authorizeRequest).toHaveBeenCalledOnce())
+      if (reason === 'user') await f.service.cancel()
+      else {
+        f.service.setForeground(false)
+        await f.service.waitForIdle()
+      }
+      await rejection
+      expect(f.records.get(old.id)).toEqual(old)
+      expect(f.storage.update).not.toHaveBeenCalled()
+      expect(f.submit).not.toHaveBeenCalled()
+      expect(f.service.getSnapshot().currentGeneratingId).toBeNull()
+    }
+  )
+
+  it('keeps cancelled creation out of history and retains retry history', async () => {
+    const denied = Object.assign(new Error('cancelled'), { name: 'AbortError' })
+    const f = fixture({ authorizeRequest: vi.fn().mockRejectedValue(denied) })
+    const onRecordCreated = vi.fn()
+    await expect(f.service.start(params, { onRecordCreated })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(f.records.size).toBe(0)
+    expect(onRecordCreated).not.toHaveBeenCalled()
+    const old = await existing(f, { error: 'original error', taskId: 'old-task' })
+    await expect(f.service.retry(old.id)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(f.records.get(old.id)).toEqual(old)
+    expect(f.submit).not.toHaveBeenCalled()
+    expect(f.service.getSnapshot().phase).toBe('idle')
+  })
+
+  it('holds the submission lock during confirmation and submits once after allowing', async () => {
+    const consent = deferred<void>()
+    const f = fixture({ authorizeRequest: () => consent.promise })
+    const start = f.service.start(params)
+    await expect(f.service.start(params)).rejects.toThrow('Another image')
+    expect(f.submit).not.toHaveBeenCalled()
+    consent.resolve()
+    await (await start).completion
+    expect(f.submit).toHaveBeenCalledOnce()
+  })
+
+  it('shows billing errors without submitting a task and rechecks on retry', async () => {
+    const authorizeRequest = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('insufficient'), { code: 20049 }))
+      .mockResolvedValue(undefined)
+    const f = fixture({ authorizeRequest })
+    const handle = await f.service.start(params)
+    expect(await handle.completion).toMatchObject({ status: 'error', errorCode: 20049 })
+    expect(f.submit).not.toHaveBeenCalled()
+    await (await f.service.retry(handle.recordId)).completion
+    expect(authorizeRequest).toHaveBeenCalledTimes(2)
+    expect(f.submit).toHaveBeenCalledOnce()
+  })
+})
+
+describe('canResumeImageGeneration', () => {
+  async function failedRecord(f: ReturnType<typeof fixture>) {
+    const handle = await f.service.start(params)
+    const record = await handle.completion
+    expect(record).toMatchObject({ status: 'error', taskId: 'task-1' })
+    return record as ImageGeneration
+  }
+
+  it.each([
+    ['an HTTP error', new Error('Image status request failed (502)')],
+    ['a network error', new TypeError('Failed to fetch')],
+  ])('resumes a task whose polling hit %s, since the task may still finish', async (_label, error) => {
+    const f = fixture()
+    f.poll.mockRejectedValueOnce(error)
+    const record = await failedRecord(f)
+    expect(record.taskFinished).toBeUndefined()
+    expect(canResumeImageGeneration(record)).toBe(true)
+  })
+
+  it.each([
+    ['with an error code', [{ uuid: 'failed', status: 'failed' as const, error_code: 'ai_provider_error' }]],
+    ['without details', [{ uuid: 'failed', status: 'failed' as const }]],
+  ])('retries a failure the provider reported as finished %s', async (_label, items) => {
+    const f = fixture()
+    f.poll.mockResolvedValueOnce({ ...done, items })
+    const record = await failedRecord(f)
+    expect(record.taskFinished).toBe(true)
+    expect(canResumeImageGeneration(record)).toBe(false)
+  })
+
+  it('resumes interrupted and unsaved tasks', async () => {
+    const interrupted = fixture()
+    await existing(interrupted, { status: 'generating', taskId: 'task-1' })
+    await interrupted.service.bootstrap()
+    const interruptedRecord = interrupted.records.get('existing')
+    expect(interruptedRecord && canResumeImageGeneration(interruptedRecord)).toBe(true)
+
+    const unsaved = fixture()
+    const update = unsaved.storage.update.getMockImplementation()
+    unsaved.storage.update.mockImplementation(async (id, patch) => {
+      if (patch.taskId) throw new Error('disk full')
+      return update ? update(id, patch) : null
+    })
+    const handle = await unsaved.service.start(params)
+    const record = await handle.completion
+    expect(record).toMatchObject({ errorCode: 'image_task_persistence_failed', taskId: 'task-1' })
+    expect(record && canResumeImageGeneration(record)).toBe(true)
+  })
+
+  it('clears the finished mark when a record is resumed or retried', async () => {
+    const f = fixture()
+    await existing(f, { taskId: 'task-1', taskFinished: true, error: 'All images failed to generate' })
+    f.poll.mockResolvedValueOnce(pending).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const resumed = await f.service.resume('existing')
+    expect(resumed).toMatchObject({ status: 'error', taskId: 'task-1' })
+    expect(resumed?.taskFinished).toBeUndefined()
+    await existing(f, { id: 'other', taskId: 'task-2', taskFinished: true })
+    f.poll.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const retried = await (await f.service.retry('other')).completion
+    expect(retried?.taskFinished).toBeUndefined()
+  })
+
+  it('needs a failed record that kept its task ID', () => {
+    expect(canResumeImageGeneration({ status: 'error', taskId: 'task-1' })).toBe(true)
+    expect(canResumeImageGeneration({ status: 'error', taskId: undefined })).toBe(false)
+    expect(canResumeImageGeneration({ status: 'done', taskId: 'task-1' })).toBe(false)
+    expect(canResumeImageGeneration({ status: 'error', taskId: 'task-1', taskFinished: true })).toBe(false)
   })
 })

@@ -3,30 +3,34 @@ import {
   type CompactionRunOptions,
   CompactionService,
   type CompactionServiceResult,
+  describeCompactionFailure,
   getRequestOverheadBeyond,
   isAutoCompactionEnabled,
   type RequestOverheadTokens,
 } from '@chatbox/core/application/context'
 import { hasPendingSessionGeneration, withSessionGenerationLock } from '@chatbox/core/generation'
 import type { SessionLockState } from '@chatbox/core/session/action-gates'
+import { t } from 'i18next'
 import { v4 as uuidv4 } from 'uuid'
 import { rendererApplication } from '@/app/renderer-application'
 import { getLogger } from '@/lib/utils'
-import { settingsService } from '@/settings-runtime'
 import { setCompactionUIState } from '@/stores/atoms/compactionAtoms'
 import { getSessionLockStateNow } from '@/stores/session/action-guard'
 import { getSessionAgentModeEntry } from '@/stores/session/agent-mode'
-import { readConversationAnchorId, enqueueCompactionRequest, hasQueuedWork } from '@/stores/session/message-queue'
+import { enqueueCompactionRequest, hasQueuedWork, readConversationAnchorId } from '@/stores/session/message-queue'
 import { getSessionSettings } from '@/stores/session/session-settings'
+import { readRuntimeContextWindow, resolveTokenEstimationPolicy } from '../token-estimation/policy'
 import { rendererTokenEstimation } from '../token-estimation/row-history-service'
-import { resolveTokenEstimationPolicy } from '../token-estimation/policy'
 import { getCompactionContext } from './compaction-context'
-import { resolveCompactionBudget } from './compaction-detector'
-import { getConfiguredContextWindow, getEffectiveMaxOutputTokens } from './context-pressure'
+import { resolveSessionCompactionBudget } from './compaction-detector'
+import { compactionProgress } from './compaction-progress'
+import { refreshRuntimeContextWindow } from './runtime-context'
 import { generateSummaryWithStream } from './summary-generator'
+
 const log = getLogger('compaction')
 
 const compactionService = new CompactionService({
+  progress: compactionProgress,
   sessions: {
     getSessionHeader: (sessionId) => rendererApplication.sessions.getSessionHeader(sessionId),
     getSessionContextSource: (request) => rendererApplication.sessions.getSessionContextSource(request),
@@ -34,34 +38,28 @@ const compactionService = new CompactionService({
     commitSessionCompaction: (sessionId, operation) =>
       rendererApplication.sessions.commitSessionCompaction(sessionId, operation),
   },
-  settings: settingsService,
+  settings: rendererApplication.settings,
   policy: {
     async measure({ sessionId, header: session, sessionSettings, globalSettings, pendingMessage, requestOverhead }) {
-      const providerId = session.settings?.provider ?? globalSettings.defaultChatModel?.provider
-      const modelId = session.settings?.modelId ?? globalSettings.defaultChatModel?.model
-      if (!modelId) return null
+      const { provider, modelId } = sessionSettings
+      if (!provider || !modelId) return null
 
       try {
-        const model = providerId ? { provider: providerId, modelId } : undefined
+        await refreshRuntimeContextWindow(provider, modelId, () => readRuntimeContextWindow(sessionSettings))
         const policy = await resolveTokenEstimationPolicy(
-          { ...sessionSettings, provider: providerId, modelId },
+          sessionSettings,
           getSessionAgentModeEntry(sessionId, session).value === 'on'
         )
         const estimate = await rendererTokenEstimation.estimate({
           sessionId,
           constructedMessage: pendingMessage,
-          model,
+          model: { provider, modelId },
           maxContextMessageCount: sessionSettings.maxContextMessageCount,
           modelSupportToolUseForFile: policy.modelSupportToolUseForFile ?? false,
           sandboxMode: policy.sandboxMode,
           language: globalSettings.language,
         })
-        const budget = resolveCompactionBudget(
-          modelId,
-          { compactionThreshold: globalSettings.compactionThreshold },
-          getConfiguredContextWindow(globalSettings, providerId, modelId),
-          getEffectiveMaxOutputTokens(globalSettings, providerId, modelId, sessionSettings.maxTokens)
-        )
+        const budget = resolveSessionCompactionBudget(sessionSettings, globalSettings)
         // The estimate counts the history only; tools and every extra instruction sit outside it.
         return budget ? { tokens: estimate.totalTokens + getRequestOverheadBeyond(requestOverhead), budget } : null
       } catch (error) {
@@ -69,6 +67,7 @@ const compactionService = new CompactionService({
         return null
       }
     },
+    getBudget: ({ sessionSettings, globalSettings }) => resolveSessionCompactionBudget(sessionSettings, globalSettings),
     getCompactionContext(session, sessionSettings, pendingMessage) {
       return getCompactionContext(session, sessionSettings, pendingMessage)
     },
@@ -96,15 +95,10 @@ export interface ManualCompactionOptions {
  */
 export type ManualCompactionOutcome = 'started' | 'queued' | 'queue-full' | 'queue-failed'
 
+/** `busy` — another reply, compression or queued item owns the session; the request was not accepted. */
+export type TargetedCompactionOutcome = 'started' | 'busy'
+
 export { isAutoCompactionEnabled }
-
-export function isCompactionInProgress(sessionId: string): boolean {
-  return compactionService.isInProgress(sessionId)
-}
-
-export function needsCompaction(sessionId: string): Promise<boolean> {
-  return compactionService.needsCompaction(sessionId)
-}
 
 export function recordRequestOverhead(sessionId: string, overhead: RequestOverheadTokens): void {
   compactionService.recordRequestOverhead(sessionId, overhead)
@@ -162,31 +156,55 @@ export async function requestManualCompaction(
     return enqueueManualCompaction(sessionId, request, conversationAnchorId)
   }
 
-  return runAcceptedCompaction(sessionId, options, request, conversationAnchorId)
+  return runAcceptedCompaction(
+    sessionId,
+    { kind: options.force ? 'manual' : 'automatic' },
+    { prompt: options.prompt },
+    () => enqueueManualCompaction(sessionId, request, conversationAnchorId)
+  )
 }
 
-async function runAcceptedCompaction(
+/**
+ * Compress the conversation through `targetMessageId` and place the summary right after it.
+ *
+ * The request names one message, so it is never queued: a later queue turn could find a different
+ * conversation around it. A busy session rejects it instead.
+ */
+export async function requestTargetedCompaction(
   sessionId: string,
-  options: ManualCompactionOptions,
-  request: { prompt?: string; force?: boolean },
-  conversationAnchorId?: string
-): Promise<ManualCompactionOutcome> {
+  targetMessageId: string,
+  options: Pick<ManualCompactionOptions, 'prompt'> = {}
+): Promise<TargetedCompactionOutcome> {
+  if (hasPendingSessionGeneration(sessionId) || !canCompressNow(sessionId, await getSessionLockStateNow(sessionId))) {
+    return 'busy'
+  }
+  return runAcceptedCompaction(
+    sessionId,
+    { kind: 'targeted', targetMessageId },
+    { prompt: options.prompt },
+    () => 'busy' as const
+  )
+}
+
+/** Run an admitted compression in its own generation turn, or hand it to `whenBusy` if the session became busy. */
+async function runAcceptedCompaction<Busy extends string>(
+  sessionId: string,
+  request: CompactionRequest,
+  options: CompactionRunOptions,
+  whenBusy: () => Busy
+): Promise<'started' | Busy> {
   // Resolve the acceptance decision independently of the summary lifetime;
   // subsequent sends still wait for the complete generation turn.
   return new Promise((resolve, reject) => {
     let started = false
     const action = withSessionGenerationLock(sessionId, async () => {
       if (!canCompressNow(sessionId, await getSessionLockStateNow(sessionId))) {
-        resolve(enqueueManualCompaction(sessionId, request, conversationAnchorId))
+        resolve(whenBusy())
         return
       }
       started = true
       resolve('started')
-      await runCompactionWithUIState(
-        sessionId,
-        { kind: options.force ? 'manual' : 'automatic' },
-        { prompt: options.prompt }
-      )
+      await runCompactionWithUIState(sessionId, request, options)
     })
 
     void action.catch((error: unknown) => {
@@ -198,6 +216,7 @@ async function runAcceptedCompaction(
         status: 'failed',
         error: error instanceof Error ? error.message : String(error),
         retryPrompt: options.prompt,
+        retryTargetMessageId: request.kind === 'targeted' ? request.targetMessageId : undefined,
       })
       log.log('error', 'Manual compaction could not run', { error })
     })
@@ -221,8 +240,13 @@ async function compactWithUIState(
         error: null,
         streamingText: '',
         summaryMessageId: null,
+        segment: undefined,
       })
       options.onStart?.()
+    },
+    onSegment: (segment) => {
+      setCompactionUIState(sessionId, { segment, streamingText: '' })
+      options.onSegment?.(segment)
     },
     onStreamUpdate: (text) => {
       setCompactionUIState(sessionId, { streamingText: text })
@@ -230,6 +254,19 @@ async function compactWithUIState(
     },
   })
   if (!started) return result
+  const retryTargetMessageId = request.kind === 'targeted' ? request.targetMessageId : undefined
+  // The user picked this message; dropping the request silently would read as a lost tap.
+  if (retryTargetMessageId && result.status === 'skipped' && result.reason === 'stale_path') {
+    setCompactionUIState(sessionId, {
+      status: 'failed',
+      error: t('The conversation changed before the compression finished, so nothing was compressed.'),
+      streamingText: '',
+      summaryMessageId: null,
+      retryPrompt: options.prompt,
+      retryTargetMessageId,
+    })
+    return result
+  }
   switch (result.status) {
     case 'compacted':
       setCompactionUIState(sessionId, {
@@ -242,10 +279,11 @@ async function compactWithUIState(
     case 'failed':
       setCompactionUIState(sessionId, {
         status: 'failed',
-        error: result.failure.message,
+        error: describeCompactionFailure(result.failure, (key) => t(key)),
         streamingText: '',
         summaryMessageId: null,
         retryPrompt: options.prompt,
+        retryTargetMessageId,
       })
       break
     case 'skipped':

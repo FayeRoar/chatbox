@@ -46,9 +46,7 @@ vi.mock('@/platform', () => ({
 vi.mock('@/stores/imageGenerationActions', () => ({
   startImageGeneration: startImageGenerationMock,
   getImageGenerationService: () => ({ getRecord: getImageGenerationByIdMock, getPage: getImageGenerationPageMock }),
-}))
-vi.mock('@/stores/imageGenerationStore', () => ({
-  imageGenerationStore: { getState: () => ({ currentGeneratingId: null }) },
+  getCurrentGeneratingId: () => null,
 }))
 vi.mock('@/stores/settingsStore', () => ({
   settingsStore: {
@@ -184,7 +182,7 @@ describe('Chatbox CLI image commands', () => {
 
     expect(startImageGenerationMock).toHaveBeenCalledWith(
       expect.objectContaining({ model: { provider: 'chatbox-ai', modelId: 'manifest-image' } }),
-      expect.objectContaining({ onRecordCreated: expect.any(Function) })
+      expect.objectContaining({ interactive: false, onRecordCreated: expect.any(Function) })
     )
     expect(queueBackgroundTaskNotificationMock).toHaveBeenCalledWith(
       'session-1',
@@ -530,7 +528,7 @@ describe('Chatbox CLI image commands', () => {
           toolCallId: 'tool-1',
         },
       }),
-      expect.objectContaining({ onRecordCreated: expect.any(Function) })
+      expect.objectContaining({ interactive: false, onRecordCreated: expect.any(Function) })
     )
   })
 

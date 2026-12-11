@@ -1,32 +1,18 @@
-import { binaryChunks, bytesToBase64 } from './binary-chunks'
 import { Directory, Encoding, Filesystem, type WriteFileOptions, type WriteFileResult } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
 import { Toast } from '@capacitor/toast'
+import { throwIfAborted } from '@chatbox/core/utils/abort'
+import { mimeTypeForFileName } from '@shared/mime-types'
+import { bytesToBase64 } from '@shared/utils/base64'
 import i18n from '@/i18n'
 import { getLogger } from '@/lib/utils'
 import { AndroidDocumentSaver } from './android_document_saver'
+import { binaryChunks } from './binary-chunks'
 
 const log = getLogger('android-filter-writer')
 
-const MIME_TYPES_BY_EXTENSION: Record<string, string> = {
-  csv: 'text/csv',
-  html: 'text/html',
-  jpeg: 'image/jpeg',
-  jpg: 'image/jpeg',
-  json: 'application/json',
-  md: 'text/markdown',
-  png: 'image/png',
-  svg: 'image/svg+xml',
-  txt: 'text/plain',
-  zip: 'application/zip',
-}
-
 function getMimeTypeForFilename(filename: string, fallback = '*/*'): string {
-  const extension = filename.split('.').pop()?.toLowerCase()
-  if (!extension) {
-    return fallback
-  }
-  return MIME_TYPES_BY_EXTENSION[extension] || fallback
+  return mimeTypeForFileName(filename) ?? fallback
 }
 
 export function serializeErrorForLog(error: unknown) {
@@ -85,6 +71,19 @@ export function isSaveCanceledError(error: unknown): boolean {
   }
 
   return false
+}
+
+/** The iOS share sheet rejects with this message when the user dismisses it. */
+export function isShareCanceledError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : error && typeof error === 'object' && 'message' in error
+          ? String((error as { message?: unknown }).message)
+          : ''
+  return message === 'Share canceled'
 }
 
 export class HandledExportError extends Error {
@@ -159,23 +158,6 @@ export abstract class FilterWriter {
         // File doesn't exist, we can use this path
         return currentPath
       }
-    }
-  }
-
-  async exportBlob(filename: string, blob: Blob, encoding?: 'utf8' | 'ascii' | 'utf16') {
-    try {
-      const data = await blob.text()
-      const config = this.getWriteConfig(filename)
-      const result = await Filesystem.writeFile({
-        path: config.path,
-        data: data,
-        directory: config.directory,
-        encoding: encoding as Encoding,
-        recursive: config.recursive,
-      })
-      await this.handlePostWrite(result)
-    } catch (error) {
-      await this.handleError(error)
     }
   }
 
@@ -324,8 +306,21 @@ export class IOSFilterWriter extends FilterWriter {
     })
   }
 
-  protected handleError(error: unknown): Promise<never> {
-    return Promise.reject(error)
+  protected async handleError(error: unknown): Promise<never> {
+    if (isSaveCanceledError(error) || isShareCanceledError(error)) {
+      throw error
+    }
+    log.error('handleError', serializeErrorForLog(error))
+    try {
+      await Toast.show({
+        text: i18n.t('Failed to save file: {{error}}', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      })
+    } catch (toastError) {
+      log.warn('handleError:toastFailed', { error: serializeErrorForLog(toastError) })
+    }
+    throw new HandledExportError(error)
   }
 
   async exportTextFile(filename: string, content: string) {
@@ -441,47 +436,11 @@ export class AndroidFilterWriter extends FilterWriter {
         })
         tempUri = result.uri
       }
-      signal?.throwIfAborted()
+      throwIfAborted(signal)
       const saveResult = await AndroidDocumentSaver.saveFile({ sourceUri: tempUri, suggestedName: filename, mimeType })
       await this.handlePostWrite({ uri: saveResult.uri })
     } finally {
       await this.cleanupCacheTempFile(tempPath, filename)
-    }
-  }
-
-  async exportBlob(filename: string, blob: Blob, encoding?: 'utf8' | 'ascii' | 'utf16') {
-    const data = await blob.text()
-    try {
-      log.info('exportBlob:documentsAttempt', { filename, encoding, blobType: blob.type, contentLength: data.length })
-      await this.checkOrRequestPermission()
-      const result = await this.writeTextToDocuments(filename, data, encoding as Encoding | undefined)
-      await this.handlePostWrite(result)
-    } catch (error) {
-      log.warn('exportBlob:documentsFailed', {
-        filename,
-        stage: 'documents-write',
-        error: serializeErrorForLog(error),
-      })
-      try {
-        log.warn('exportBlob:fallbackPicker:start', { filename, stage: 'fallback-cache-then-picker' })
-        await this.exportTextFileWithSystemPicker(filename, data, blob.type || getMimeTypeForFilename(filename))
-        log.warn('exportBlob:fallbackPicker:success', { filename, stage: 'fallback-cache-then-picker' })
-      } catch (fallbackError) {
-        if (isSaveCanceledError(fallbackError)) {
-          log.info('exportBlob:fallbackPicker:canceled', {
-            filename,
-            stage: 'fallback-cache-then-picker',
-            error: serializeErrorForLog(fallbackError),
-          })
-          throw fallbackError
-        }
-        log.error('exportBlob:fallbackPicker:failed', {
-          filename,
-          stage: 'fallback-cache-then-picker',
-          error: serializeErrorForLog(fallbackError),
-        })
-        await this.handleError(fallbackError)
-      }
     }
   }
 

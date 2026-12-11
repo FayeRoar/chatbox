@@ -15,10 +15,11 @@ import { StreamableHTTPClientTransport as LegacyHTTPClientTransport } from '@mod
 import { type JSONValue as AIToolJSONValue, dynamicTool, type ToolSet } from 'ai'
 import Emittery from 'emittery'
 import { isEqual } from 'lodash'
+import { fitTextHead, getToolOutputBudget, type ToolOutputBudget } from '../generation/tool-output-budget'
 import { formatMCPError } from './error'
 import { mcpToolSchema } from './mcp-tool-schema'
 import { createMCPFetch, type MCPAuthorizationProvider, type MCPPlatformDependencies } from './platform'
-import type { MCPProtocolMode, MCPServerConfig, MCPServerStatus } from './types'
+import type { MCPProtocolMode, MCPServerConfig, MCPServerStatus, MCPToolGroup } from './types'
 
 type TransportConfig = MCPServerConfig['transport']
 type ManagedTransport = { close(): Promise<void>; onclose?: () => void; onerror?: (error: Error) => void }
@@ -75,6 +76,48 @@ function toModelOutput({ output }: { output: unknown }) {
       return { type: 'text' as const, text: JSON.stringify(part) ?? String(part) }
     }),
   }
+}
+
+/** Text toModelOutput sends the model for a content part; undefined for an image, which it sends as a file. */
+function modelText(part: unknown): string | undefined {
+  if (part && typeof part === 'object' && 'type' in part) {
+    if (part.type === 'text' && 'text' in part) return String(part.text)
+    if (part.type === 'image' && 'data' in part && 'mimeType' in part) return undefined
+  }
+  return JSON.stringify(part) ?? String(part)
+}
+
+/**
+ * Shortens the text an MCP result shows the model (every part but images, or structured content when there
+ * is no other content) to the call's output budget, in order. A shortened part becomes a text part holding
+ * the kept prefix of its model text; images and parts that fit stay as they are.
+ */
+function fitMCPResult(result: unknown, budget: ToolOutputBudget): unknown {
+  if (!result || typeof result !== 'object' || !('content' in result) || !Array.isArray(result.content)) return result
+  const structuredOnly =
+    result.content.length === 0 && 'structuredContent' in result && result.structuredContent !== undefined
+  const parts: unknown[] = structuredOnly
+    ? [{ type: 'text', text: JSON.stringify(result.structuredContent) }]
+    : result.content
+  const text = parts
+    .map(modelText)
+    .filter((part) => part !== undefined)
+    .join('\n')
+  let remaining = fitTextHead(text, budget)
+  if (remaining === text.length) return result
+  const notice =
+    `[Output limit reached: showing the first ${remaining} of ${text.length} characters of text; ` +
+    `${text.length - remaining} characters were omitted. This tool returns its result in one piece, so call it ` +
+    'again with arguments that select less, such as a narrower query or its paging options if it has them.]'
+  const content = parts.flatMap((part) => {
+    const partText = modelText(part)
+    if (partText === undefined) return [part]
+    const kept = partText.slice(0, remaining)
+    remaining = Math.max(0, remaining - partText.length - 1)
+    if (kept === partText) return [part]
+    return kept ? [{ type: 'text', text: kept }] : []
+  })
+  return { ...result, content: [...content, { type: 'text', text: notice }] }
 }
 
 function closeClientOnAbort(client: Pick<MCPClient, 'close'>, signal?: AbortSignal): () => void {
@@ -677,23 +720,22 @@ export function createMCPController(dependencies: MCPPlatformDependencies) {
       }
     },
 
-    getAvailableTools(serverIds?: ReadonlySet<string>): ToolSet {
-      const toolSet: ToolSet = {}
+    /** Running servers' tools keyed by their MCP names, guarded against stale connections. */
+    getAvailableToolGroups(serverIds?: ReadonlySet<string>): MCPToolGroup[] {
+      const groups: MCPToolGroup[] = []
       for (const { instance, config } of this.servers.values()) {
         if (serverIds && !serverIds.has(config.id)) continue
-        const mcpTools = instance.getAvailableTools()
-        for (const [toolName, tool] of Object.entries(mcpTools)) {
+        const tools: ToolSet = {}
+        for (const [toolName, tool] of Object.entries(instance.getAvailableTools())) {
           const rawExecute = tool.execute?.bind(tool)
-          const name = normalizeToolName(config.name, toolName)
-          if (name in toolSet) throw new Error(`MCP tool name collision: ${name}`)
-          toolSet[name] = {
+          tools[toolName] = {
             ...tool,
             execute: async (args, options) => {
               try {
                 throwIfAborted(options.abortSignal)
                 if (instance.status.state !== 'running')
                   throw new Error('MCP connection is unavailable; execution result may be unknown')
-                return await rawExecute?.(args, options)
+                return fitMCPResult(await rawExecute?.(args, options), getToolOutputBudget(options))
               } catch (err) {
                 // 返回而非抛出，否则会导致流程中断。
                 // 必须返回可 JSON 序列化的结构：直接返回原始 Error/MCPClientError 会把脏数据写进对话历史，
@@ -706,8 +748,13 @@ export function createMCPController(dependencies: MCPPlatformDependencies) {
             },
           }
         }
+        groups.push({ serverId: config.id, server: config.name, tools })
       }
-      return toolSet
+      return groups
+    },
+
+    getAvailableTools(serverIds?: ReadonlySet<string>): ToolSet {
+      return flattenMCPToolGroups(this.getAvailableToolGroups(serverIds))
     },
   }
 }
@@ -716,7 +763,50 @@ export type MCPController = ReturnType<typeof createMCPController>
 
 const SERVER_NAME_REGEX = /^[A-Za-z0-9_-]+$/
 
-function normalizeToolName(serverName: string, toolName: string) {
+export function flattenMCPToolGroups(groups: MCPToolGroup[]): ToolSet {
+  const toolSet: ToolSet = {}
+  for (const { name, tool } of nameMCPTools(groups)) {
+    if (name in toolSet) throw new Error(`MCP tool name collision: ${name}`)
+    toolSet[name] = tool
+  }
+  return toolSet
+}
+
+/**
+ * Model-facing tool names. Names that would collide (servers sharing a name, or non-ASCII server
+ * names that drop the prefix) all get a suffix derived from the stable server id, so the mapping
+ * survives restarts and reordering, and their descriptions name the server for the model.
+ */
+export function nameMCPTools(groups: MCPToolGroup[]) {
+  const named = groups.flatMap((group) =>
+    Object.entries(group.tools).map(([toolName, tool]) => ({
+      group,
+      toolName,
+      tool,
+      name: normalizeToolName(group.server, toolName),
+    }))
+  )
+  const counts = new Map<string, number>()
+  for (const { name } of named) counts.set(name, (counts.get(name) ?? 0) + 1)
+  return named.map((entry) => {
+    if (counts.get(entry.name) === 1) return entry
+    // Function names are limited to 64 characters by OpenAI-compatible APIs.
+    const name = `${entry.name.slice(0, 57)}_${shortHash(`${entry.group.serverId}\0${entry.toolName}`)}`
+    const original = typeof entry.tool.description === 'string' ? entry.tool.description : ''
+    const description = `[MCP server: ${entry.group.server}] ${original}`.trimEnd()
+    return { ...entry, name, tool: { ...entry.tool, description } as ToolSet[string] }
+  })
+}
+
+function shortHash(value: string): string {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < value.length; index++) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193)
+  }
+  return (hash >>> 0).toString(36).padStart(7, '0').slice(-6)
+}
+
+export function normalizeToolName(serverName: string, toolName: string) {
   serverName = serverName.replace(/\s+/g, '_')
   if (SERVER_NAME_REGEX.test(serverName)) {
     return `mcp__${serverName.toLowerCase()}__${toolName}`

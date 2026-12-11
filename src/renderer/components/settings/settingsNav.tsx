@@ -7,6 +7,7 @@ import {
   IconBrain,
   IconCategory,
   IconCircleDottedLetterM,
+  IconCpu,
   IconDatabase,
   IconFileText,
   IconInfoCircle,
@@ -34,6 +35,7 @@ export type SettingsPageKey =
   | 'chatbox-ai'
   | 'provider'
   | 'default-models'
+  | 'local-models'
   | 'web-search'
   | 'mcp'
   | 'knowledge-base'
@@ -95,6 +97,10 @@ export function getSettingsNavGroups(): SettingsNavGroup[] {
           icon: IconListDetails,
           testId: TestId.settings.navDefaultModels,
         },
+        // Ollama and LM Studio run beside the desktop app; other platforms don't reach them yet.
+        ...(platform.type === 'desktop'
+          ? [{ key: 'local-models' as const, label: 'Local Models', icon: IconCpu }]
+          : []),
       ],
     },
     { title: 'Capabilities', items: capabilities },
@@ -150,8 +156,10 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
   { page: 'chat', id: 'temperature', label: 'Temperature' },
   { page: 'chat', id: 'top-p', label: 'Top P' },
   { page: 'chat', id: 'stream', label: 'Stream output' },
+  { page: 'chat', id: 'show-copilots', label: 'Show My Copilots in New Conversations' },
   { page: 'chat', id: 'message-layout', label: 'Message layout' },
-  { page: 'chat', id: 'message-meta', label: 'Show below messages' },
+  { page: 'chat', id: 'message-meta', label: 'Message info' },
+  { page: 'chat', id: 'message-meta', label: 'Model name' },
   { page: 'chat', id: 'show-avatar', label: 'Show Avatar' },
   { page: 'chat', id: 'hide-system-prompt', label: 'Hide system prompt' },
   { page: 'chat', id: 'auto-scroll', label: 'Auto-scroll new messages to top' },
@@ -184,6 +192,7 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
   { page: 'appearance', id: 'theme-color', label: 'Theme color' },
   { page: 'appearance', id: 'font-size', label: 'Font Size' },
   { page: 'appearance', id: 'startup-page', label: 'Startup Page' },
+  { page: 'appearance', id: 'image-generation-game', label: 'Play a mini game while images generate' },
   { page: 'appearance', id: 'user-avatar', label: 'User Avatar' },
   { page: 'appearance', id: 'assistant-avatar', label: 'Default Assistant Avatar' },
   { page: 'appearance', id: 'background-image', label: 'Background Image' },

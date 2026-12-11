@@ -346,11 +346,16 @@ export default function SessionList(props: Props) {
       fetchNextPage()
     }
   }, [hasNextPage, isFetchingNextPage, fetchNextPage])
-  // A page that ends inside a collapsed folder adds no visible rows, and
-  // Virtuoso reports the end again only when the row count changes; keep
-  // loading until the list reaches a group that is shown. A failed read stops
-  // here; scrolling to the end retries it.
+  // Virtuoso reports the end again only when the row count changes. A page
+  // that ends inside a collapsed folder adds no visible rows, and a list reset
+  // back to its first page (after a move) restores a row count whose end was
+  // already reported; keep loading while the list ends in a collapsed folder or
+  // rests at its end. A failed read stops here; scrolling to the end retries it.
+  // Each landed page re-runs the check: a fast read can settle before the list
+  // ever renders it as in flight, leaving every other condition unchanged.
+  const [atListEnd, setAtListEnd] = useState(false)
   const lastLoadedSession = sortedSessions?.at(-1)
+  const lastLoadedSessionId = lastLoadedSession?.id
   const lastLoadedCollapsed = useMemo(() => {
     if (!lastLoadedSession) return false
     const group = getSessionListGroup(
@@ -359,19 +364,28 @@ export default function SessionList(props: Props) {
     )
     return group.kind === 'folder' && collapsedFolderIds.includes(group.folderId)
   }, [lastLoadedSession, folders, collapsedFolderIds])
+  // biome-ignore lint/correctness/useExhaustiveDependencies: lastLoadedSessionId re-runs the check per landed page
   useEffect(() => {
-    if (lastLoadedCollapsed && hasNextPage && !isFetchingNextPage && !isFetchNextPageError) {
+    if ((lastLoadedCollapsed || atListEnd) && hasNextPage && !isFetchingNextPage && !isFetchNextPageError) {
       void fetchNextPage()
     }
-  }, [lastLoadedCollapsed, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage])
+  }, [
+    lastLoadedSessionId,
+    lastLoadedCollapsed,
+    atListEnd,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  ])
   const virtuosoComponents = useMemo(
     () =>
-      hasNextPage
+      isFetchingNextPage
         ? {
             Footer: SessionListLoadingFooter,
           }
         : {},
-    [hasNextPage]
+    [isFetchingNextPage]
   )
   const isEmpty = Boolean(sortedSessions) && groupedItems.items.length === 0
   useEffect(() => {
@@ -443,6 +457,7 @@ export default function SessionList(props: Props) {
               }
             }}
             endReached={onEndReached}
+            atBottomStateChange={setAtListEnd}
             components={virtuosoComponents}
             groupContent={(index) => {
               const item = groupedItems.groups[index].header

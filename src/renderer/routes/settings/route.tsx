@@ -14,6 +14,7 @@ import clsx from 'clsx'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Toaster } from 'sonner'
+import { trackDeepSeekImportClick } from '@/analytics/deepseek-import'
 import { ICON_SIZE, ICON_STROKE_WIDTH, IconButton } from '@/components/common/IconButton'
 import { ScalableIcon } from '@/components/common/ScalableIcon'
 import Page from '@/components/layout/Page'
@@ -120,7 +121,7 @@ function useSettingsSearch(query: string): SettingsSearchResult[] {
       if (!item) return []
       return [
         {
-          key: `${entry.page}:${entry.id}`,
+          key: `${entry.page}:${entry.id}:${entry.label}`,
           entry,
           label: String(t(entry.label, entry.labelOptions ?? {})),
           pageLabel: pageLabel(item),
@@ -267,7 +268,7 @@ export function SettingsRoot() {
         <div className="flex flex-col gap-5 px-3 pt-3 pb-6">
           <SettingsSearchInput value={query} onChange={setQuery} />
           {query ? (
-            <div className="rounded-xl bg-chatbox-background-primary p-1">
+            <div className="rounded-xl bg-chatbox-background-raised p-1">
               <SettingsSearchResults results={results} onSelect={openResult} />
             </div>
           ) : (
@@ -276,7 +277,7 @@ export function SettingsRoot() {
                 <Flex
                   align="center"
                   gap="sm"
-                  className="rounded-xl bg-chatbox-background-primary px-3.5 py-3 text-chatbox-tint-primary"
+                  className="rounded-xl bg-chatbox-background-raised px-3.5 py-3 text-chatbox-tint-primary"
                 >
                   <Flex
                     align="center"
@@ -305,7 +306,7 @@ export function SettingsRoot() {
                     <Text fz={12} fw={600} c="chatbox-tertiary" px={14}>
                       {t(group.title)}
                     </Text>
-                    <div className="flex flex-col overflow-hidden rounded-xl bg-chatbox-background-primary">
+                    <div className="flex flex-col overflow-hidden rounded-xl bg-chatbox-background-raised">
                       {group.items
                         .filter((item) => item.key !== 'chatbox-ai')
                         .map((item, index) => (
@@ -313,6 +314,9 @@ export function SettingsRoot() {
                             key={item.key}
                             to={`/settings/${item.key}` as '/settings'}
                             data-testid={item.testId}
+                            onClick={() => {
+                              if (item.key === 'data') trackDeepSeekImportClick({ content: 'data_backup' })
+                            }}
                             className={clsx(
                               'flex min-h-11 items-center gap-3 px-3.5 no-underline text-chatbox-tint-primary active:bg-chatbox-background-gray-secondary',
                               index > 0 && 'border-0 border-t border-solid border-chatbox-border-primary'
@@ -373,6 +377,9 @@ export function SettingsRoot() {
                       disabled={pathname === `/settings/${item.key}`}
                       to={`/settings/${item.key}` as '/settings'}
                       data-testid={item.testId}
+                      onClick={() => {
+                        if (item.key === 'data') trackDeepSeekImportClick({ content: 'data_backup' })
+                      }}
                       aria-current={active ? 'page' : undefined}
                       className={clsx(
                         'flex h-8 items-center gap-2 rounded-md px-2 no-underline select-none',

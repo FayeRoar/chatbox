@@ -338,6 +338,7 @@ export const MessageStatusSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('preparing_tool_call'),
     toolName: z.string().optional(),
+    startedAt: z.number().optional(),
     progress: z
       .object({
         kind: z.enum(['size_kb', 'lines']),
@@ -388,6 +389,11 @@ export const MessageSchema = z.object({
   name: z.string().optional(),
   generating: z.boolean().optional(),
   aiProvider: z.union([ModelProviderSchema, z.string()]).optional(),
+  /**
+   * Provider display name when the reply was generated (e.g. "DeepSeek" or a custom provider's name). Kept on the
+   * message so the name survives provider renames and deletions.
+   */
+  aiProviderName: z.string().optional(),
   /** Display name of the generating model (e.g. "Claude API (claude-sonnet-4-6)"), for the UI only. */
   model: z.string().optional(),
   /**
@@ -429,6 +435,7 @@ export const MessageSchema = z.object({
   compactedLinks: z.array(MessageLinkSchema).optional(),
   isForkMarker: z.boolean().optional(), // Marks a UI-only fork boundary message
   forkedFromSessionId: z.string().optional(),
+  feedback: z.enum(['like', 'dislike']).optional().catch(undefined),
 })
 
 // Compaction point schema (for context management)
@@ -481,6 +488,8 @@ export const SessionHeaderSchema = z.object({
   archivedAt: z.number().optional(),
   copilotId: z.string().optional(),
   assistantAvatarKey: z.string().optional(),
+  /** Name shown beside the assistant avatar on replies; overrides the copilot and provider names. */
+  assistantName: z.string().optional(),
   backgroundImage: ImageSourceSchema.optional(),
   settings: SessionSettingsSchema.optional(),
   threadName: z.string().optional(),
@@ -572,6 +581,20 @@ export type ModelProvider = z.infer<typeof ModelProviderSchema>
 export type MessageStatus = z.infer<typeof MessageStatusSchema>
 export type MessageBackgroundTask = z.infer<typeof MessageBackgroundTaskSchema>
 export type Message = z.infer<typeof MessageSchema>
+export type MessageRating = NonNullable<Message['feedback']>
+export type MessageFeedbackReason =
+  | 'solved_problem'
+  | 'followed_instructions'
+  | 'high_quality_output'
+  | 'fast_and_efficient'
+  | 'helpful_autonomy'
+  | 'not_solved'
+  | 'ignored_instructions'
+  | 'incorrect_information'
+  | 'low_quality_output'
+  | 'slow_or_verbose'
+  | 'unwanted_autonomy'
+  | 'other'
 export type SessionType = z.infer<typeof SessionTypeSchema>
 export type CompactionPoint = z.infer<typeof CompactionPointSchema>
 export type Session = z.infer<typeof SessionSchema>

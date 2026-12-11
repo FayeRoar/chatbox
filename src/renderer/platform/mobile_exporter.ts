@@ -1,8 +1,9 @@
-import { binaryChunks } from './binary-chunks'
 import { Toast } from '@capacitor/toast'
+import { isAbortError, throwIfAborted } from '@chatbox/core/utils/abort'
 import i18n from '@/i18n'
 import { getLogger } from '@/lib/utils'
 import { CHATBOX_BUILD_PLATFORM } from '@/variables'
+import { binaryChunks } from './binary-chunks'
 import {
   AndroidFilterWriter,
   type FilterWriter,
@@ -10,6 +11,7 @@ import {
   IOSFilterWriter,
   isHandledExportError,
   isSaveCanceledError,
+  isShareCanceledError,
   serializeErrorForLog,
 } from './filter_writer'
 import type { Exporter, StreamingExportResult } from './interfaces'
@@ -24,35 +26,13 @@ export default class MobileExporter implements Exporter {
     this.writer = platform === 'ios' ? new IOSFilterWriter() : new AndroidFilterWriter()
   }
 
-  async exportBlob(filename: string, blob: Blob, encoding?: 'utf8' | 'ascii' | 'utf16') {
-    log.info('exportBlob called', { filename, blobSize: blob.size, blobType: blob.type, encoding })
-    try {
-      await this.writer.exportBlob(filename, blob, encoding)
-      log.info('exportBlob success', { filename })
-    } catch (error) {
-      if (isSaveCanceledError(error)) {
-        log.info('exportBlob canceled', { filename, error: serializeErrorForLog(error) })
-        return
-      }
-      if (isHandledExportError(error)) {
-        log.info('exportBlob failed after showing an error', {
-          filename,
-          error: serializeErrorForLog(error.originalError),
-        })
-        return
-      }
-      log.error('exportBlob failed', { filename, error: serializeErrorForLog(error) })
-      throw error
-    }
-  }
-
   async exportTextFile(filename: string, content: string) {
     log.info('exportTextFile called', { filename, contentLength: content.length })
     try {
       await this.writer.exportTextFile(filename, content)
       log.info('exportTextFile success', { filename })
     } catch (error) {
-      if (isSaveCanceledError(error)) {
+      if (isSaveCanceledError(error) || isShareCanceledError(error)) {
         log.info('exportTextFile canceled', { filename, error: serializeErrorForLog(error) })
         return
       }
@@ -74,7 +54,7 @@ export default class MobileExporter implements Exporter {
       await this.writer.exportImageFile(basename, base64Data)
       log.info('exportImageFile success', { basename })
     } catch (error) {
-      if (isSaveCanceledError(error)) {
+      if (isSaveCanceledError(error) || isShareCanceledError(error)) {
         log.info('exportImageFile canceled', { basename, error: serializeErrorForLog(error) })
         return
       }
@@ -97,7 +77,7 @@ export default class MobileExporter implements Exporter {
       await this.writer.exportByUrl(filename, url)
       log.info('exportByUrl success', { filename })
     } catch (error) {
-      if (isSaveCanceledError(error)) {
+      if (isSaveCanceledError(error) || isShareCanceledError(error)) {
         log.info('exportByUrl canceled', {
           filename,
           urlOrigin,
@@ -137,8 +117,9 @@ export default class MobileExporter implements Exporter {
     } catch (error) {
       if (signal?.aborted)
         throw signal.reason instanceof Error ? signal.reason : new DOMException('Operation canceled', 'AbortError')
-      if (error instanceof DOMException && error.name === 'AbortError') throw error
-      if (isSaveCanceledError(error)) throw new DOMException('Operation canceled', 'AbortError')
+      if (isAbortError(error)) throw error
+      if (isSaveCanceledError(error) || isShareCanceledError(error))
+        throw new DOMException('Operation canceled', 'AbortError')
       await Toast.show({ text: i18n.t('Failed to export file: {{error}}', { error }) })
       throw error
     }
@@ -155,9 +136,9 @@ export default class MobileExporter implements Exporter {
         if (actualPath === undefined) actualPath = await this.writer.writeFirstBinaryChunk(filename, chunk)
         else await this.writer.appendBinaryChunk(filename, chunk, actualPath)
       }
-      signal?.throwIfAborted()
+      throwIfAborted(signal)
       if (actualPath === undefined) actualPath = await this.writer.writeFirstBinaryChunk(filename, new Uint8Array())
-      signal?.throwIfAborted()
+      throwIfAborted(signal)
       await this.writer.completeExport(filename, actualPath)
     } finally {
       if (actualPath !== undefined) await this.writer.cleanupPartialExport(filename, actualPath)

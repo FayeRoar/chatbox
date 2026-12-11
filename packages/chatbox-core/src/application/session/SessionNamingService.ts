@@ -2,6 +2,9 @@ import type { ModelMessage } from 'ai'
 import { isExpectedGenerationError } from '../../models/error-classification'
 import type { ModelInterface } from '../../models/types'
 import type { ModelFactoryPort, SettingsRepositoryPort } from '../../ports'
+import type { SessionHeader } from '../../types/session'
+import type { SessionHeaderRead } from '../../ports/session-row-repository'
+import { SessionRowConflictError } from '../../ports/session-row-store'
 import { nameConversation } from '../../prompts'
 import {
   buildNameGenerationAttemptKey,
@@ -10,11 +13,9 @@ import {
   shouldBackfillThreadName,
   UNTITLED_SESSION_NAME,
 } from '../../session/auto-title'
-import type { SessionHeaderRead } from '../../ports/session-row-repository'
-import type { SessionHeader } from '../../ports/session-read-model'
 import type { Language, Message, ModelProvider, SessionSettings, Settings } from '../../types'
-import type { SessionUseCasePort } from './session-use-case-port'
 import { SessionNotFoundError } from './SessionWriteCoordinator'
+import type { SessionUseCasePort } from './session-use-case-port'
 
 export interface ScheduledNameGeneration {
   cancel(): void
@@ -272,7 +273,8 @@ export class SessionNamingService {
       if (!current || namingIdentity(current) !== expectedIdentity || !canWrite(current)) return false
       return await this.writeGeneratedName(session, name, mode, canWrite !== ALWAYS_ELIGIBLE)
     } catch (error: unknown) {
-      if (error instanceof SessionNotFoundError) return false
+      // A commit after the header read stales the naming snapshot; a later scheduling pass retries it.
+      if (error instanceof SessionNotFoundError || error instanceof SessionRowConflictError) return false
       if (!isExpectedGenerationError(error)) {
         this.dependencies.reportUnexpectedError(error)
       }

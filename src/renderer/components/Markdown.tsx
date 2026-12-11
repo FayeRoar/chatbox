@@ -1,6 +1,7 @@
 import { sanitizeUrl } from '@braintree/sanitize-url'
-import { useTheme } from '@mui/material'
+import katex from 'katex'
 import type { Code, Root } from 'mdast'
+import type { Math as MathNode } from 'mdast-util-math'
 import {
   type ComponentProps,
   type CSSProperties,
@@ -13,6 +14,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -21,6 +23,7 @@ import rehypeKatex from 'rehype-katex'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import type { ThemedToken } from 'shiki'
 import * as latex from '../packages/latex'
 import { isRenderableCodeLanguage } from './Artifact'
 import 'katex/dist/katex.min.css' // `rehype-katex` does not import the CSS for you
@@ -56,15 +59,24 @@ import {
   IconJson,
   IconPlayerPlayFilled,
   type IconProps,
-  IconWorldUpload,
   IconTextWrap,
   IconTextWrapDisabled,
+  IconWorldUpload,
 } from '@tabler/icons-react'
 import clsx from 'clsx'
 import { visit } from 'unist-util-visit'
 import { AppTooltip as Tooltip } from '@/components/ui/tooltip'
 import { useCopied } from '@/hooks/useCopied'
-import { highlight, highlightSync, preloadLanguage, type ShikiTheme } from '../packages/shiki'
+import { uiStore, useUIStore } from '@/stores/uiStore'
+import {
+  canStreamHighlight,
+  createStreamHighlighter,
+  highlight,
+  highlightSync,
+  preloadLanguage,
+  type ShikiTheme,
+  type StreamHighlighter,
+} from '../packages/shiki'
 import { ScalableIcon } from './common/ScalableIcon'
 import { ImageViewer, ImageViewerItem } from './ImageViewer'
 import IconDart from './icons/Dart'
@@ -73,7 +85,6 @@ import { MessageMermaid, SVGPreview } from './Mermaid'
 import { SandboxFileLink } from './message-parts/SandboxFileLink'
 import { parseSandboxLinkHref } from './message-parts/sandbox-link'
 import { type StreamingTextSegment, useStreamingTextSegments, wrapStreamingSegmentsInHast } from './streaming-text-fade'
-import { rehypeTranscriptBlocks } from './chat/transcript-markdown-blocks'
 import './shiki-code.css'
 
 const CODE_BLOCK_COLLAPSE_LINE_THRESHOLD = 7
@@ -81,7 +92,7 @@ type RehypePlugins = NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlu
 type RemarkPlugins = NonNullable<ComponentProps<typeof ReactMarkdown>['remarkPlugins']>
 type CodeNodeData = NonNullable<Code['data']> & { hProperties?: Record<string, unknown> }
 
-function isUnclosedFencedCode(node: Code, source: string): boolean {
+function isUnclosedFencedBlock(node: Code | MathNode, source: string, openingPattern: RegExp): boolean {
   const startOffset = node.position?.start.offset
   const endOffset = node.position?.end.offset
   if (startOffset === undefined || endOffset !== source.length) return false
@@ -90,15 +101,77 @@ function isUnclosedFencedCode(node: Code, source: string): boolean {
   const openingLine = source
     .slice(startOffset, openingLineEnd === -1 ? source.length : openingLineEnd)
     .replace(/\r$/, '')
-  const openingFence = openingLine.match(/^ {0,3}(`{3,}|~{3,})/)
+  const openingFence = openingLine.match(openingPattern)
   if (!openingFence) return false
   if (node.position?.start.line === node.position?.end.line) return true
 
   const fence = openingFence[1]
   const endingLineStart = source.lastIndexOf('\n', Math.max(startOffset, endOffset - 1)) + 1
-  const endingLine = source.slice(endingLineStart, endOffset).replace(/\r$/, '')
-  const closingFence = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}[\\t ]*$`)
+  const openingLineStart = source.lastIndexOf('\n', startOffset - 1) + 1
+  const quoteDepth = source.slice(openingLineStart, startOffset).match(/>/g)?.length ?? 0
+  let endingLine = source.slice(endingLineStart, endOffset).replace(/\r$/, '')
+  // Remove enclosing quote markers while preserving any markers inside the fenced content.
+  for (let depth = 0; depth < quoteDepth; depth++) endingLine = endingLine.replace(/^[\t ]*>[\t ]?/, '')
+  const closingFence = new RegExp(`^ {0,3}\\${fence[0]}{${fence.length},}[\\t ]*$`)
   return !closingFence.test(endingLine)
+}
+
+function isUnclosedFencedCode(node: Code, source: string): boolean {
+  return isUnclosedFencedBlock(node, source, /^ {0,3}(`{3,}|~{3,})/)
+}
+
+function isUnclosedMathBlock(node: MathNode, source: string): boolean {
+  return isUnclosedFencedBlock(node, source, /^ {0,3}(\${2,})/)
+}
+
+function canRenderDisplayMath(value: string): boolean {
+  try {
+    katex.renderToString(value, { displayMode: true, throwOnError: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Render-time KaTeX compatibility for math nodes; the message source passed to `Markdown` is left unchanged. */
+function remarkKatexCompat() {
+  return (tree: Root) => {
+    visit(tree, (node) => {
+      if (node.type !== 'math' && node.type !== 'inlineMath') return
+      const value = latex.stripEmptyArrayColumnSeparators(node.value)
+      if (value === node.value) return
+      node.value = value
+      const hChild = node.data?.hChildren?.[0]
+      if (hChild?.type === 'text') hChild.value = value
+      else if (hChild?.type === 'element') hChild.children = [{ type: 'text', value }]
+    })
+  }
+}
+
+/**
+ * While generating, the trailing `$$` block is still being written and its partial source often fails to parse.
+ * Show the last source that rendered so the formula does not flip between rendered math and a one-line error.
+ */
+function remarkHoldGeneratingMath(options: { generating?: boolean; renderedMath: Map<number, string> }) {
+  return (tree: Root, file: { value: unknown }) => {
+    if (!options.generating) {
+      options.renderedMath.clear()
+      return
+    }
+    const source = typeof file.value === 'string' ? file.value : ''
+    visit(tree, 'math', (node: MathNode) => {
+      const start = node.position?.start.offset
+      if (start === undefined || !isUnclosedMathBlock(node, source)) return
+      if (canRenderDisplayMath(node.value)) {
+        options.renderedMath.set(start, node.value)
+        return
+      }
+      const held = options.renderedMath.get(start) ?? ''
+      node.value = held
+      const code = node.data?.hChildren?.[0]
+      if (code?.type === 'element') code.children = [{ type: 'text', value: held }]
+    })
+  }
 }
 
 function remarkAddCodeIndex(options: { generating?: boolean } = {}) {
@@ -158,20 +231,27 @@ function Markdown(props: {
     () => (enableLaTeXRendering ? latex.processLaTeX(children) : children),
     [children, enableLaTeXRendering]
   )
+  const [renderedMath] = useState(() => new Map<number, string>())
   const remarkPlugins = useMemo<RemarkPlugins>(
     () =>
       enableLaTeXRendering
-        ? [remarkGfm, remarkMath, remarkBreaks, [remarkAddCodeIndex, { generating }]]
+        ? [
+            remarkGfm,
+            remarkMath,
+            remarkKatexCompat,
+            [remarkHoldGeneratingMath, { generating, renderedMath }],
+            remarkBreaks,
+            [remarkAddCodeIndex, { generating }],
+          ]
         : [remarkGfm, remarkBreaks, [remarkAddCodeIndex, { generating }]],
-    [enableLaTeXRendering, generating]
+    [enableLaTeXRendering, generating, renderedMath]
   )
   const streamingSegments = useStreamingTextSegments(processedChildren, generating, uniqueId)
   const rehypePlugins = useMemo<RehypePlugins>(() => {
     const plugins: RehypePlugins = [rehypeKatex]
     if (streamingSegments.length > 0) plugins.push([rehypeWrapStreamingSegments, streamingSegments])
-    plugins.push([rehypeTranscriptBlocks, { sourceId: uniqueId ?? fallbackId }])
     return plugins
-  }, [streamingSegments, uniqueId, fallbackId])
+  }, [streamingSegments])
 
   return (
     <ImageViewer>
@@ -196,7 +276,9 @@ function Markdown(props: {
                   hiddenCodeActions={hiddenCodeActions}
                   hiddenCodeCopyButton={hiddenCodeCopyButton}
                   enableMermaidRendering={enableMermaidRendering}
-                  generating={generating && Boolean(props['data-code-generating'])}
+                  // The remark plugin marks open fences only while generating, so this component keeps its identity
+                  // when generation ends and finished blocks stay mounted.
+                  generating={Boolean(props['data-code-generating'])}
                   forceColorScheme={forceColorScheme}
                   onCodeCopy={onCodeCopy}
                   onPreviewWebpage={onPreviewWebpage}
@@ -223,6 +305,10 @@ function Markdown(props: {
                   rel="noreferrer"
                   onClick={(e) => {
                     e.stopPropagation()
+                    if (href?.startsWith('#')) {
+                      e.preventDefault()
+                      scrollToNearestFragmentTarget(e.currentTarget, href.slice(1))
+                    }
                   }}
                 >
                   {linkChildren}
@@ -230,6 +316,12 @@ function Markdown(props: {
               )
             },
             img: ({ node, ...props }) => <MarkdownImage {...props} />,
+            // Wide tables scroll inside their own box so the surrounding reply keeps its width.
+            table: ({ node, ...props }) => (
+              <div className="markdown-table-scroll">
+                <table {...props} />
+              </div>
+            ),
           }),
           [
             uniqueId,
@@ -238,7 +330,6 @@ function Markdown(props: {
             hiddenCodeActions,
             hiddenCodeCopyButton,
             enableMermaidRendering,
-            generating,
             forceColorScheme,
             onCodeCopy,
             onPreviewWebpage,
@@ -252,6 +343,28 @@ function Markdown(props: {
 }
 
 export default memo(Markdown)
+
+function scrollToNearestFragmentTarget(link: HTMLElement, fragment: string) {
+  const id = decodeFragment(fragment)
+  if (!id) return
+  const matches = Array.from(link.ownerDocument.querySelectorAll('[id]')).filter((element) => element.id === id)
+  for (let scope = link.parentElement; scope && matches.length > 0; scope = scope.parentElement) {
+    const container = scope
+    const target = matches.find((element) => container.contains(element))
+    if (target) {
+      target.scrollIntoView({ block: 'center' })
+      return
+    }
+  }
+}
+
+function decodeFragment(fragment: string): string {
+  try {
+    return decodeURIComponent(fragment)
+  } catch {
+    return fragment
+  }
+}
 
 function parseImageDimension(value: number | string | undefined): number | undefined {
   if (typeof value === 'number') return value > 0 ? value : undefined
@@ -321,7 +434,6 @@ export const CodeRenderer = memo(
     onCodeCopy?: () => void
     onPreviewWebpage?: () => void
   }) => {
-    const theme = useTheme()
     const {
       children,
       className,
@@ -333,12 +445,12 @@ export const CodeRenderer = memo(
       onCodeCopy,
       onPreviewWebpage,
     } = props
-    const language = /language-(\w+)/.exec(className || '')?.[1] || 'text'
+    const language = /language-([\w+#]+)/.exec(className || '')?.[1] || 'text'
     if (!String(children).includes('\n')) {
       return <InlineCode className={className}>{children}</InlineCode>
     }
     if (language === 'mermaid' && enableMermaidRendering) {
-      return <MessageMermaid source={String(children)} theme={theme.palette.mode} generating={generating} />
+      return <MessageMermaid source={String(children)} generating={generating} />
     }
 
     return (
@@ -408,9 +520,15 @@ export const BlockCodeCollapsedStateProvider: React.FC<BlockCodeCollapsedStatePr
   defaultCollapsed = false,
 }) => {
   const [wrappedStates, setWrappedStates] = useState<Record<string, boolean>>({})
-  const toggleWrap = useCallback((id: string) => {
-    setWrappedStates((previous) => ({ ...previous, [id]: !previous[id] }))
-  }, [])
+  const toggleWrap = useCallback(
+    (id: string) => {
+      const { codeBlockWrap, setCodeBlockWrap } = uiStore.getState()
+      const wrapped = !(wrappedStates[id] ?? codeBlockWrap)
+      setWrappedStates((previous) => ({ ...previous, [id]: wrapped }))
+      setCodeBlockWrap(wrapped)
+    },
+    [wrappedStates]
+  )
   const [collapsedStates, setCollapsedStates] = useState<Record<string, boolean>>({})
 
   // Toggle collapse state
@@ -462,6 +580,7 @@ export const BlockCodeCollapsedStateProvider: React.FC<BlockCodeCollapsedStatePr
 // Custom hook
 export const useBlockCodeCollapsedState = (messageId: string, wrapStateId = messageId) => {
   const context = useContext(BlockCodeCollapsedStateContext)
+  const codeBlockWrap = useUIStore((state) => state.codeBlockWrap)
 
   if (context === undefined) {
     throw new Error('useBlockCodeCollapsedState must be used within a BlockCodeCollapsedStateProvider')
@@ -472,7 +591,7 @@ export const useBlockCodeCollapsedState = (messageId: string, wrapStateId = mess
   }
 
   return {
-    wrapped: context.wrappedStates[wrapStateId] ?? false,
+    wrapped: context.wrappedStates[wrapStateId] ?? codeBlockWrap,
     toggleWrap: () => context.toggleWrap(wrapStateId),
     collapsed: context.isCollapsed(messageId),
     toggleCollapsed: () => context.toggleCollapse(messageId),
@@ -520,7 +639,9 @@ const CodeIcons: { [key: string]: ElementType<IconProps> } = {
   GO: IconBrandGolang,
   GOLANG: IconBrandGolang,
   CPP: IconBrandCpp,
+  'C++': IconBrandCpp,
   CSHARP: IconBrandCSharp,
+  'C#': IconBrandCSharp,
   RUST: IconBrandRust,
   BASH: IconBrandPowershell,
   SHELL: IconBrandPowershell,
@@ -614,6 +735,106 @@ const StreamingPlainCodeBlock = memo(
   }
 )
 
+// Mirrors Shiki's getTokenStyleObject, so a line looks the same before and after the block closes.
+function tokenStyle(token: ThemedToken): CSSProperties | undefined {
+  const fontStyle = token.fontStyle ?? 0
+  if (!token.color && !fontStyle) return undefined
+  const decorations = [fontStyle & 4 ? 'underline' : '', fontStyle & 8 ? 'line-through' : ''].filter(Boolean)
+  return {
+    color: token.color,
+    fontStyle: fontStyle & 1 ? 'italic' : undefined,
+    fontWeight: fontStyle & 2 ? 'bold' : undefined,
+    textDecoration: decorations.length ? decorations.join(' ') : undefined,
+  }
+}
+
+const HighlightedLine = memo(({ tokens }: { tokens: ThemedToken[] }) => (
+  <span className="line">
+    {/* An empty block adds no line break to copied text; the newline keeps blank lines in a selection. */}
+    {tokens.every((token) => token.content.length === 0)
+      ? '\n'
+      : tokens.map((token, tokenIndex) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: a completed line's tokens never change
+          <span key={tokenIndex} style={tokenStyle(token)}>
+            {token.content}
+          </span>
+        ))}
+  </span>
+))
+
+type StreamedLines = { key: string; code: string; highlighter: StreamHighlighter | null; lines: ThemedToken[][] }
+
+const StreamingHighlightedCodeBlock = memo(
+  ({
+    code: blockText,
+    language,
+    theme,
+    lineNumberStyle,
+  }: {
+    code: string
+    language: string
+    theme: ShikiTheme
+    lineNumberStyle: CSSProperties
+  }) => {
+    const streamRef = useRef<StreamedLines | null>(null)
+    useEffect(
+      () => () => {
+        streamRef.current?.highlighter?.tokenizer.dispose()
+        streamRef.current = null
+      },
+      []
+    )
+
+    // Markdown ends every code block with a newline; the text after the last real one is the line still being written.
+    const code = blockText.endsWith('\n') ? blockText.slice(0, -1) : blockText
+    const key = `${theme}\0${language}`
+    let stream = streamRef.current
+    if (stream && (stream.key !== key || !code.startsWith(stream.code))) {
+      stream.highlighter?.tokenizer.dispose()
+      stream = null
+    }
+    if (!stream) {
+      stream = { key, code: '', highlighter: createStreamHighlighter(language, theme), lines: [] }
+      streamRef.current = stream
+    }
+    // Only the text after the previous render reaches the tokenizer, so each chunk costs its own new lines.
+    if (stream.highlighter && code.length > stream.code.length) {
+      try {
+        for (const line of stream.highlighter.tokenizer.pushCode(code.slice(stream.code.length)))
+          stream.lines.push(line)
+        stream.code = code
+      } catch (error) {
+        console.warn('Failed to highlight streaming code block; showing plain text until it finishes', error)
+        stream.highlighter.tokenizer.dispose()
+        stream.highlighter = null
+      }
+    }
+    if (!stream.highlighter) {
+      return (
+        <StreamingPlainCodeBlock lines={blockText.split('\n')} language={language} lineNumberStyle={lineNumberStyle} />
+      )
+    }
+
+    return (
+      <div className="shiki-code-wrapper max-w-full min-w-0" style={lineNumberStyle}>
+        <pre
+          className={`shiki ${theme}`}
+          style={{ backgroundColor: stream.highlighter.bg, color: stream.highlighter.fg }}
+          tabIndex={0}
+        >
+          <code className="shiki-streaming-lines">
+            {stream.lines.map((tokens, lineIndex) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: streaming lines only append, so existing indexes stay stable
+              <HighlightedLine key={lineIndex} tokens={tokens} />
+            ))}
+            <span className="line">{code.slice(code.lastIndexOf('\n') + 1)}</span>
+          </code>
+        </pre>
+      </div>
+    )
+  }
+)
+
 const ShikiCodeBlock = memo(
   ({
     code,
@@ -635,7 +856,16 @@ const ShikiCodeBlock = memo(
     }, [lines.length])
 
     if (generating) {
-      return <StreamingPlainCodeBlock lines={lines} language={language} lineNumberStyle={lineNumberStyle} />
+      return canStreamHighlight(language) ? (
+        <StreamingHighlightedCodeBlock
+          code={code}
+          language={language}
+          theme={theme}
+          lineNumberStyle={lineNumberStyle}
+        />
+      ) : (
+        <StreamingPlainCodeBlock lines={lines} language={language} lineNumberStyle={lineNumberStyle} />
+      )
     }
 
     return <HighlightedShikiCodeBlock code={code} language={language} theme={theme} lineNumberStyle={lineNumberStyle} />

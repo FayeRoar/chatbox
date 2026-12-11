@@ -4,6 +4,7 @@ import type {
   GenerateImageParams,
   ImageGenerationHandle,
   ImageGenerationRecordEvent,
+  ImageGenerationRequestOptions,
   ImageGenerationServiceOptions,
   ImageGenerationSnapshot,
   ImageGenerationTaskResponse,
@@ -15,6 +16,17 @@ const CANCELLED = 'Image generation was cancelled.'
 const INTERRUPTED = 'Image generation was interrupted. Resume the existing task or retry explicitly.'
 const UNSAVED_TASK =
   'An image task was submitted but could not be saved. Resume the existing task before generating again.'
+
+/**
+ * Whether polling the record's existing provider task can still deliver its result. A failed
+ * record that kept its task ID is resumable (interrupted, unsaved, polling or saving errors) unless
+ * the provider itself reported the task finished, in which case polling only returns the same
+ * failure and the record is retried instead. Records saved before `taskFinished` existed stay
+ * resumable; resuming them re-polls once and records the finished state.
+ */
+export function canResumeImageGeneration(record: Pick<ImageGeneration, 'status' | 'taskId' | 'taskFinished'>) {
+  return record.status === 'error' && Boolean(record.taskId) && !record.taskFinished
+}
 
 interface Attempt {
   recordId: string
@@ -63,6 +75,7 @@ function terminalUpdate(result: ImageGenerationTaskResponse, expected: number): 
       : undefined,
     errorCode: isError ? failed?.error_code : undefined,
     errorItemUuid: isError ? failed?.uuid : undefined,
+    taskFinished: true,
   }
 }
 
@@ -241,6 +254,7 @@ export class ImageGenerationService {
         aspectRatio: params.aspectRatio === 'auto' ? undefined : params.aspectRatio,
       }
       await this.initialize()
+      const authorizationError = await this.authorize(normalized, attempt, options)
       record = {
         ...normalized,
         id: this.options.createId?.() ?? uuid(),
@@ -255,7 +269,11 @@ export class ImageGenerationService {
       this.assert(attempt)
       attempt.recordId = record.id
       this.setState(record.id, 'preparing')
-      return this.handle(record, attempt, this.generate(record, attempt))
+      return this.handle(
+        record,
+        attempt,
+        authorizationError ? this.fail(record.id, attempt, authorizationError.error) : this.generate(record, attempt)
+      )
     } catch (error) {
       try {
         if (record) await this.update(record.id, errorUpdate(error))
@@ -298,10 +316,30 @@ export class ImageGenerationService {
       const data = /^(https?:\/\/|data:)/.test(key) ? key : await this.options.resolveReferenceImage(key)
       if (!data)
         throw new Error('A reference image could not be loaded. Remove it and add the image again before generating.')
-      references.push(data)
+      const prepared =
+        params.model.provider === 'chatbox-ai' && this.options.prepareReferenceImage
+          ? await this.options.prepareReferenceImage(data)
+          : data
+      this.assert(attempt)
+      references.push(prepared)
     }
     this.assert(attempt)
     return references
+  }
+
+  private async authorize(
+    params: GenerateImageParams,
+    attempt: Attempt,
+    options: ImageGenerationRequestOptions
+  ): Promise<{ error: unknown } | undefined> {
+    try {
+      await this.options.authorizeRequest?.(params, attempt.controller.signal, options.interactive === true)
+      this.assert(attempt)
+    } catch (error) {
+      this.assert(attempt)
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      return { error }
+    }
   }
 
   private async generate(record: ImageGeneration, attempt: Attempt): Promise<ImageGeneration | null> {
@@ -517,6 +555,7 @@ export class ImageGenerationService {
         recordId,
         {
           taskId: record.taskId,
+          taskFinished: undefined,
           status: 'generating',
           error: undefined,
           errorCode: undefined,
@@ -534,16 +573,20 @@ export class ImageGenerationService {
     }
   }
 
-  async retry(recordId: string): Promise<ImageGenerationHandle> {
+  async retry(recordId: string, options: ImageGenerationRequestOptions = {}): Promise<ImageGenerationHandle> {
     const attempt = this.acquire(recordId)
+    let recordReset = false
     try {
       const record = await this.getRecord(recordId)
       this.assert(attempt)
       if (!record) throw new Error('Record not found')
+      const authorizationError = await this.authorize(record, attempt, options)
+      recordReset = true
       const updated = await this.update(
         recordId,
         {
           taskId: undefined,
+          taskFinished: undefined,
           status: 'pending',
           error: undefined,
           errorCode: undefined,
@@ -553,10 +596,14 @@ export class ImageGenerationService {
       )
       this.assert(attempt)
       if (!updated) throw new Error('Record not found')
-      return this.handle(updated, attempt, this.generate(updated, attempt))
+      return this.handle(
+        updated,
+        attempt,
+        authorizationError ? this.fail(recordId, attempt, authorizationError.error) : this.generate(updated, attempt)
+      )
     } catch (error) {
       try {
-        if (error instanceof Error && error.name === 'AbortError') await this.fail(recordId, attempt, error)
+        if (recordReset && attempt.controller.signal.aborted) await this.fail(recordId, attempt, error)
       } finally {
         this.release(attempt)
       }

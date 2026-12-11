@@ -1,16 +1,20 @@
-import { visitSelectedSessionMessages } from './session-row-scan'
 import { supportsImageReferenceInput } from '@chatbox/core/application/image-generation'
+import { throwAbortErrorIfAborted } from '@chatbox/core/utils/abort'
+import { getAcceptedImageBackgroundTaskResult } from '@shared/image-background-task-result'
 import { type ImageGeneration, ModelProviderEnum } from '@shared/types'
 import { requestAppActionApproval } from '@/packages/app-action-approval'
 import { type AvailableImageModel, getAvailableImageModels } from '@/packages/image-model-catalog'
 import storage from '@/storage'
-import { getImageGenerationService, startImageGeneration } from '@/stores/imageGenerationActions'
-import { imageGenerationStore } from '@/stores/imageGenerationStore'
+import {
+  getCurrentGeneratingId,
+  getImageGenerationService,
+  startImageGeneration,
+} from '@/stores/imageGenerationActions'
 import { settingsStore } from '@/stores/settingsStore'
-import { getAcceptedImageBackgroundTaskResult } from './background-task-result'
 import { getComputePointsRemainingRatio } from './compute-points'
 import { queueImageTaskCompletion, queueImageTaskCompletionError } from './image-task-follow-up'
 import { ChatboxCliUsageError, integerFlag, stringFlag } from './parser'
+import { visitSelectedSessionMessages } from './session-row-scan'
 import type { ChatboxCliCommandContext, ChatboxCliCommandDefinition } from './types'
 
 const MAX_REFERENCE_LENGTH = 1_000
@@ -196,7 +200,7 @@ function compactRecord(record: ImageGeneration, options?: { displayedInline?: bo
     record.status === 'pending' ||
     record.status === 'generating' ||
     record.errorCode === 'image_task_persistence_failed'
-  const hasActiveRunner = imageGenerationStore.getState().currentGeneratingId === record.id
+  const hasActiveRunner = getCurrentGeneratingId() === record.id
   const displayedInline = options?.displayedInline === true && record.generatedImages.length > 0
   return {
     id: record.id,
@@ -241,7 +245,7 @@ function restoredExecutionResult(record: ImageGeneration): Record<string, unknow
     record.status === 'pending' ||
     record.status === 'generating' ||
     record.errorCode === 'image_task_persistence_failed'
-  const hasActiveRunner = imageGenerationStore.getState().currentGeneratingId === record.id
+  const hasActiveRunner = getCurrentGeneratingId() === record.id
 
   if (waitingForCompletion && hasActiveRunner) {
     return {
@@ -502,7 +506,7 @@ async function generateImage(context: ChatboxCliCommandContext): Promise<Record<
     throw new Error('Image generation cannot start without matching structured approval details.')
   }
 
-  if (context.abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  throwAbortErrorIfAborted(context.abortSignal)
 
   return cacheExecution(cacheKey, signature, async () => {
     const handle = await startImageGeneration(
@@ -520,6 +524,7 @@ async function generateImage(context: ChatboxCliCommandContext): Promise<Record<
         },
       },
       {
+        interactive: false,
         onRecordCreated: async (record) => {
           await storage.setItemNow<PersistedImageExecution>(persistedExecutionKey, {
             version: 1,

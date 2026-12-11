@@ -168,6 +168,7 @@ describe('ChatMessageService', () => {
       },
       input: { text: 'Please review this paragraph' },
       name: 'Writing coach',
+      copilotName: 'Writing coach',
       systemPrompt: 'Help improve my writing',
       sessionSettings: { provider: 'openai', modelId: 'gpt-test', temperature: 0.4 },
       onSessionPersisted: persisted,
@@ -195,6 +196,59 @@ describe('ChatMessageService', () => {
     expect(harness.sessions.size).toBe(1)
     expect(harness.createSession).toHaveBeenCalledTimes(2)
     expect(harness.generation).toHaveBeenCalledTimes(1)
+  })
+
+  it('files the new session into the requested project', async () => {
+    const harness = createHarness()
+
+    await harness.service.sendNewSession({
+      idempotencyKey: 'project-draft',
+      folderId: 'project-1',
+      input: { text: 'Plan the launch' },
+      sessionSettings: { provider: 'openai', modelId: 'gpt-test' },
+    })
+
+    expect(harness.createSession).toHaveBeenCalledWith(expect.objectContaining({ folderId: 'project-1' }), undefined, {
+      copilotName: undefined,
+    })
+    expect([...harness.sessions.values()][0]).toMatchObject({ folderId: 'project-1' })
+  })
+
+  it('names the Copilot project after the Copilot, not the conversation title', async () => {
+    const harness = createHarness()
+
+    await harness.service.sendNewSession({
+      idempotencyKey: 'copilot-draft',
+      copilot: { copilotId: 'tutor' },
+      copilotName: 'Tutor',
+      input: { text: 'Explain fractions' },
+      sessionSettings: { provider: 'openai', modelId: 'gpt-test' },
+    })
+
+    expect(harness.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ copilotId: 'tutor', name: 'Explain fractions' }),
+      undefined,
+      { copilotName: 'Tutor' }
+    )
+  })
+
+  it('keeps an explicit conversation title on a Copilot chat', async () => {
+    const harness = createHarness()
+
+    await harness.service.sendNewSession({
+      idempotencyKey: 'copilot-named',
+      copilot: { copilotId: 'tutor' },
+      copilotName: 'Tutor',
+      name: 'Fractions homework',
+      input: { text: 'Explain fractions' },
+      sessionSettings: { provider: 'openai', modelId: 'gpt-test' },
+    })
+
+    expect(harness.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ copilotId: 'tutor', name: 'Fractions homework' }),
+      undefined,
+      { copilotName: 'Tutor' }
+    )
   })
 
   it('persists an existing user and assistant turn before generation starts', async () => {
@@ -348,6 +402,46 @@ describe('ChatMessageService', () => {
         operationType: 'regenerate',
       }
     )
+  })
+
+  it('drops a repeated retry instead of forking again after the first reply settles', async () => {
+    const user: Message = { id: 'user', role: 'user', contentParts: [{ type: 'text', text: 'Question' }] }
+    const oldAnswer: Message = {
+      id: 'old-answer',
+      role: 'assistant',
+      contentParts: [{ type: 'text', text: 'Old answer' }],
+    }
+    const session: Session = {
+      id: 'retry-twice',
+      name: 'Retry twice',
+      type: 'chat',
+      settings: { provider: 'openai', modelId: 'gpt-test' },
+      messages: [user, oldAnswer],
+    }
+    const harness = createHarness(session)
+    let finishReply = () => {}
+    harness.generation.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishReply = resolve
+        })
+    )
+
+    const first = harness.service.retryMessage(session.id, oldAnswer.id)
+    const repeatedTap = harness.service.retryMessage(session.id, oldAnswer.id)
+    await vi.waitFor(() => expect(harness.generation).toHaveBeenCalledTimes(1))
+    const tapWhileStreaming = harness.service.retryMessage(session.id, oldAnswer.id)
+    await Promise.all([repeatedTap, tapWhileStreaming])
+    finishReply()
+    await first
+
+    expect(harness.generation).toHaveBeenCalledTimes(1)
+    const updated = harness.sessions.get(session.id)
+    expect(updated?.messages).toHaveLength(2)
+    expect(updated?.messageForksHash?.[user.id].lists.map((list) => list.messages.map(({ id }) => id))).toEqual([
+      [oldAnswer.id],
+      [],
+    ])
   })
 
   it('keeps an anchored summary in the shared prefix when retrying', async () => {

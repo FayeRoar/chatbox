@@ -16,6 +16,7 @@ export const MESSAGE_ERROR_CODES = {
   FILE_PREPROCESS_FAILED: 20041,
   FILE_STORAGE_QUOTA_EXCEEDED: 20042,
   EMPTY_ATTACHMENT_CONTENT: 20043,
+  IMAGE_POINTS_INSUFFICIENT: 20049,
   CHATBOX_AI_OCR_QUOTA_EXHAUSTED: 20044,
   CHATBOX_AI_FREE_OCR_QUOTA_EXHAUSTED: 20045,
 } as const
@@ -76,6 +77,15 @@ export class ModelProviderNotFoundError extends BaseError {
   }
 }
 
+/** The provider ended a one-shot reply through its content filter or an error, so the partial output is unusable. */
+export class IncompleteGenerationError extends BaseError {
+  public finishReason: 'content-filter' | 'error'
+  constructor(finishReason: 'content-filter' | 'error') {
+    super(`Generation stopped early: ${finishReason}`)
+    this.finishReason = finishReason
+  }
+}
+
 export class OCRError extends BaseError {
   public code: number
   public ocrProvider: string
@@ -107,6 +117,11 @@ export class ChatboxAIAPIError extends BaseError {
       code: MESSAGE_ERROR_CODES.CHATBOX_AI_QUOTA_EXHAUSTED, // 小于 20000 是为了兼容旧版本
       i18nKey:
         'You have used up your monthly Chatbox AI quota. Please <OpenSettingButton>go to Settings</OpenSettingButton> to view your quota usage or upgrade your plan.',
+    },
+    image_points_insufficient: {
+      name: 'image_points_insufficient',
+      code: MESSAGE_ERROR_CODES.IMAGE_POINTS_INSUFFICIENT,
+      i18nKey: 'Insufficient points',
     },
     // 超出每日免费配额
     free_token_quota_exhausted: {
@@ -338,6 +353,23 @@ export class ChatboxAIAPIError extends BaseError {
       i18nKey:
         'MinerU API token is required. Please go to <OpenDocumentParserSettingButton>Settings</OpenDocumentParserSettingButton> and configure your MinerU API token.',
     },
+    deepseek_parser_api_key_required: {
+      name: 'deepseek_parser_api_key_required',
+      code: 20050,
+      i18nKey:
+        'You have selected DeepSeek as the document parser, but no DeepSeek API key is set up yet. Please <OpenDeepSeekProviderSettingButton>add it in the DeepSeek model provider settings</OpenDeepSeekProviderSettingButton>, or choose a different <OpenDocumentParserSettingButton>document parser</OpenDocumentParserSettingButton>.',
+    },
+    deepseek_insufficient_balance: {
+      name: 'deepseek_insufficient_balance',
+      code: 20051,
+      i18nKey: 'Your DeepSeek account balance is insufficient. Please top up your DeepSeek account and try again.',
+    },
+    deepseek_parser_file_too_large: {
+      name: 'deepseek_parser_file_too_large',
+      code: 20052,
+      i18nKey:
+        'This file exceeds the DeepSeek document parsing limits (100 MiB and 1,000 pages). Please upload a smaller file.',
+    },
     document_parser_not_configured: {
       name: 'document_parser_not_configured',
       code: 20034,
@@ -361,6 +393,12 @@ export class ChatboxAIAPIError extends BaseError {
       code: 20036,
       i18nKey:
         'You have selected SearXNG as the search provider, but an instance URL has not been entered yet. Please <OpenExtensionSettingButton>click here to open Settings</OpenExtensionSettingButton> and enter your SearXNG instance URL, or choose a different search provider.',
+    },
+    deepseek_api_key_required: {
+      name: 'deepseek_api_key_required',
+      code: 20048,
+      i18nKey:
+        'You have selected DeepSeek as the search provider, but no DeepSeek API key is set up yet. Please <OpenDeepSeekProviderSettingButton>add it in the DeepSeek model provider settings</OpenDeepSeekProviderSettingButton>, or choose a different <OpenExtensionSettingButton>search provider</OpenExtensionSettingButton>.',
     },
     parse_link_failed: {
       name: 'parse_link_failed',
@@ -423,4 +461,20 @@ interface ChatboxAIAPIErrorDetail {
   name: string
   code: number
   i18nKey: string
+}
+
+/** Whether a provider error text reports a request larger than the model's context window. */
+export function isContextLengthError(errorText: string | null | undefined): boolean {
+  if (!errorText) return false
+  const text = errorText.toLowerCase()
+  return (
+    text.includes('context_length_exceeded') ||
+    // Ollama's Qwen renderer, after truncating an overflowing request down to no user message.
+    text.includes('no user query found') ||
+    text.includes('prompt is too long') ||
+    text.includes('maximum context length') ||
+    text.includes('input token limit') ||
+    (text.includes('token') && text.includes('exceed') && text.includes('limit')) ||
+    (text.includes('exceed') && text.includes('max_prompt_tokens'))
+  )
 }

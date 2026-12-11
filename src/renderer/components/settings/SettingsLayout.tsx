@@ -143,7 +143,7 @@ export function SettingsSection({
       <div
         className={clsx(
           'settings-section-body flex flex-col min-w-0',
-          !bare && 'border border-solid bg-chatbox-background-primary',
+          !bare && 'border border-solid bg-chatbox-background-raised',
           !bare && (density === 'touch' ? 'rounded-xl' : 'rounded-2xl'),
           !bare && (tone === 'danger' ? 'border-chatbox-border-error' : 'border-chatbox-border-primary')
         )}
@@ -166,19 +166,22 @@ export function SettingsSection({
  * choices are passed as they are, since a label would operate the first button inside them.
  */
 export function SettingRow({
-  id,
+  settingId,
   label,
   description,
   control,
   controlLayout = 'inline',
+  labelAction,
   status,
   children,
   disabled,
   testId,
 }: {
   /** Anchor for settings search. */
-  id?: string
+  settingId?: string
   label: ReactNode
+  /** Small action for the whole row, beside the label or under the description in the two-column layout. */
+  labelAction?: ReactNode
   description?: ReactNode
   control?: ReactNode | ((id: string) => ReactNode)
   controlLayout?: 'inline' | 'block'
@@ -198,7 +201,7 @@ export function SettingRow({
   const [flash, setFlash] = useState(false)
 
   useEffect(() => {
-    if (!id || highlightedId !== id) return
+    if (!settingId || highlightedId !== settingId) return
     ref.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })
     setFlash(true)
     const timer = setTimeout(() => {
@@ -206,12 +209,29 @@ export function SettingRow({
       settingsHighlightStore.setState({ id: null })
     }, 1600)
     return () => clearTimeout(timer)
-  }, [highlightedId, id])
+  }, [highlightedId, settingId])
+
+  const labelText = labelFor ? (
+    <Text
+      component="label"
+      htmlFor={labelFor}
+      fz={density === 'compact' ? 13 : 14}
+      fw={500}
+      lh="20px"
+      className={clsx('text-pretty', !disabled && 'cursor-pointer')}
+    >
+      {label}
+    </Text>
+  ) : (
+    <Text component="div" fz={density === 'compact' ? 13 : 14} fw={500} lh="20px" className="text-pretty">
+      {label}
+    </Text>
+  )
 
   return (
     <div
       ref={ref}
-      data-setting-id={id}
+      data-setting-id={settingId}
       data-testid={testId}
       data-density={density}
       data-layout={controlLayout}
@@ -224,21 +244,13 @@ export function SettingRow({
     >
       <div className="settings-row-main">
         <div className="settings-row-label flex flex-col gap-0.5 min-w-0">
-          {labelFor ? (
-            <Text
-              component="label"
-              htmlFor={labelFor}
-              fz={density === 'compact' ? 13 : 14}
-              fw={500}
-              lh="20px"
-              className={clsx('text-pretty', !disabled && 'cursor-pointer')}
-            >
-              {label}
-            </Text>
+          {labelAction ? (
+            <div className="settings-row-heading">
+              {labelText}
+              <div className="settings-row-label-action">{labelAction}</div>
+            </div>
           ) : (
-            <Text component="div" fz={density === 'compact' ? 13 : 14} fw={500} lh="20px" className="text-pretty">
-              {label}
-            </Text>
+            labelText
           )}
           {description && (
             <Text component="div" fz={12} c="chatbox-tertiary" lh="18px" className="text-pretty">
@@ -289,7 +301,7 @@ export function SettingsListItem({
 
 /** Boolean setting that applies immediately; the switch sits right of the label at every width. */
 export function SettingSwitchRow({
-  id,
+  settingId,
   label,
   description,
   checked,
@@ -299,7 +311,7 @@ export function SettingSwitchRow({
   switchTestId,
   indent,
 }: {
-  id?: string
+  settingId?: string
   label: ReactNode
   description?: ReactNode
   checked: boolean | undefined
@@ -313,7 +325,7 @@ export function SettingSwitchRow({
   const density = useSettingsDensity()
   return (
     <SettingRow
-      id={id}
+      settingId={settingId}
       label={indent ? <span className="ps-5 block">{label}</span> : label}
       description={description && indent ? <span className="ps-5 block">{description}</span> : description}
       status={status}

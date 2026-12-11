@@ -605,6 +605,25 @@ describe('SessionService', () => {
     })
   })
 
+  test('preserves existing conversation dates and ordering when rebuilding the session list', async () => {
+    const harness = createHarness()
+    const older = createTestSession('older')
+    const newer = createTestSession('newer')
+    await harness.repository.seedSession(older)
+    await harness.repository.seedSession(newer)
+    harness.repository.records.set(older.id, { ...createTestRecord(older, 40_000), createdAt: 10_000 })
+    harness.repository.records.set(newer.id, { ...createTestRecord(newer, 30_000), createdAt: 20_000 })
+
+    await expect(harness.service.recoverSessionList()).resolves.toEqual({ recovered: 2, failed: 0 })
+
+    expect(harness.repository.records.get(older.id)).toMatchObject({ createdAt: 10_000, sortOrder: 40_000 })
+    expect(harness.repository.records.get(newer.id)).toMatchObject({ createdAt: 20_000, sortOrder: 30_000 })
+    expect(harness.published.at(-1)).toMatchObject({
+      type: 'session-list-reset',
+      visible: { items: [{ id: older.id }, { id: newer.id }] },
+    })
+  })
+
   test('preserves a metadata-only archive when rebuilding the session list', async () => {
     const harness = createHarness()
     const session = createTestSession('session-1')
@@ -647,7 +666,7 @@ describe('SessionService', () => {
 
     await expect(harness.service.recoverSessionList()).resolves.toEqual({ recovered: 1, failed: 0 })
 
-    expect(harness.repository.records.get(session.id)).not.toHaveProperty('archivedAt')
+    expect(harness.repository.records.get(session.id)?.archivedAt).toBeUndefined()
     expect(harness.repository.records.get(session.id)?.recoveryArchived).toBeUndefined()
   })
 
@@ -668,21 +687,45 @@ describe('SessionService', () => {
     })
   })
 
-  test('rebuilds readable metadata when the archived metadata snapshot cannot be read', async () => {
+  test('leaves the index intact if its recovery snapshot cannot be read', async () => {
     const harness = createHarness()
     const session = createTestSession('session-1')
     await harness.repository.seedSession(session)
+    const original = createTestRecord(session, 1)
+    harness.repository.records.set(session.id, original)
+    const clear = vi.spyOn(harness.repository.meta, 'clear')
     vi.spyOn(harness.repository.meta, 'getAllIncludingHidden').mockRejectedValue(new Error('meta read failed'))
+    await expect(harness.service.recoverSessionList()).rejects.toThrow('meta read failed')
+    expect(clear).not.toHaveBeenCalled()
+    expect(harness.repository.records.get(session.id)).toEqual(original)
+  })
 
-    await expect(harness.service.recoverSessionList()).resolves.toEqual({ recovered: 1, failed: 0 })
+  test.each([false, true])('preserves unreadable metadata with hidden=%s', async (hidden) => {
+    const harness = createHarness()
+    const session = createTestSession('unreadable')
+    await harness.repository.seedSession(session)
+    const original = {
+      ...createTestRecord(session, 42),
+      name: 'Important chat',
+      folderId: 'folder',
+      starred: true,
+      hidden,
+    }
+    harness.repository.records.set(session.id, original)
+    vi.spyOn(harness.repository, 'getSessionHeader').mockRejectedValue(new Error('migration failed'))
+    await expect(harness.service.recoverSessionList()).resolves.toEqual({ recovered: 0, failed: 1 })
+    expect(harness.repository.records.get(session.id)).toEqual(original)
+  })
 
-    expect(harness.repository.records.get(session.id)).toMatchObject({ id: session.id })
-    expect(harness.repository.records.get(session.id)).not.toHaveProperty('archivedAt')
-    expect(harness.log).toHaveBeenCalledWith(
-      'warn',
-      'Failed to preserve archived metadata during session-list recovery',
-      expect.objectContaining({ error: expect.objectContaining({ message: 'meta read failed' }) })
-    )
+  test('creates a retryable list entry for unreadable data whose metadata is missing', async () => {
+    const harness = createHarness()
+    const session = createTestSession('orphan')
+    await harness.repository.seedSession(session)
+    harness.repository.records.delete(session.id)
+    vi.spyOn(harness.repository, 'getSessionHeader').mockRejectedValue(new Error('migration failed'))
+    await expect(harness.service.recoverSessionList()).resolves.toEqual({ recovered: 0, failed: 1 })
+    expect(harness.repository.records.get(session.id)).toMatchObject({ id: session.id, name: session.id })
+    expect(harness.repository.records.get(session.id)?.hidden).not.toBe(true)
   })
 
   test('updates sort order in session metadata and refreshes the visible list', async () => {
@@ -934,5 +977,29 @@ describe('SessionService', () => {
 
     await expect(deletionResult).resolves.toEqual(expect.objectContaining({ message: 'bulk deletion failed' }))
     expect(Boolean(harness.repository.inspectSession(delayed.id))).toBe(false)
+  })
+
+  test('logs createSession persistence failures with the underlying cause chain before rethrowing', async () => {
+    const harness = createHarness()
+    const cause = new Error('ExecuteSet: prepareSQL step failed rc: 11 message: database disk image is malformed')
+    const writeError = Object.assign(new Error('Session row store operation failed: write-rows (created-session)'), {
+      cause,
+    })
+    vi.spyOn(harness.writes, 'create').mockRejectedValueOnce(writeError)
+
+    await expect(harness.service.createSession({ name: 'New Chat', type: 'chat' })).rejects.toBe(writeError)
+    expect(harness.log).toHaveBeenCalledWith(
+      'error',
+      'Failed to create session in repository',
+      expect.objectContaining({
+        sessionId: 'created-session',
+        error: expect.objectContaining({
+          message: 'Session row store operation failed: write-rows (created-session)',
+          cause: expect.objectContaining({
+            message: 'ExecuteSet: prepareSQL step failed rc: 11 message: database disk image is malformed',
+          }),
+        }),
+      })
+    )
   })
 })

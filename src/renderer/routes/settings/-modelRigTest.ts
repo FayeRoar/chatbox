@@ -1,3 +1,5 @@
+import { isSystemVoiceInput, type SystemSpeechStatus } from '@chatbox/core/domain/settings'
+import { resolveNativeWebSearchApiKey } from '@shared/services/native-web-search'
 import type { Settings } from '@shared/types'
 import { ModelProviderEnum } from '@shared/types'
 import type { PictureRef } from './-modelRigSettings'
@@ -21,6 +23,7 @@ export type ModelRigTestDeps = {
   pingChat: (provider: string, modelId: string, vision?: boolean) => Promise<void>
   testMineru: (token: string) => Promise<boolean>
   searchWeb: () => Promise<void>
+  getSystemSpeechStatus: () => Promise<SystemSpeechStatus>
 }
 
 const CHATBOX_OCR_MODEL_ID = 'chatbox-ocr-1'
@@ -43,6 +46,7 @@ export async function runSlotTest(slotId: ModelRigSlotId, deps: ModelRigTestDeps
   try {
     switch (slotId) {
       case 'asr':
+        return await testVoiceInputSlot(deps)
       case 'tts':
         return fail('This feature is not available yet', 'No setup is needed.')
       case 'llm':
@@ -110,6 +114,32 @@ function testMemorySlot(slotId: 'embedding' | 'rerank', deps: ModelRigTestDeps):
   return ok(0)
 }
 
+async function testVoiceInputSlot(deps: ModelRigTestDeps): Promise<SlotTestResult> {
+  const selection = deps.settings.voiceInputModel
+  if (!selection || isSystemVoiceInput(selection)) {
+    const status = await deps.getSystemSpeechStatus()
+    if (!status.available || !status.localeSupported) {
+      return fail(
+        'On-device speech recognition is not available',
+        'Choose Chatbox AI or a speech recognition model from a provider you configured.'
+      )
+    }
+    return ok(0)
+  }
+  if (isChatboxProviderSafe(selection.provider)) {
+    return deps.hasLicense
+      ? ok(0)
+      : fail('Chatbox AI is not activated', 'Activate Chatbox AI, or choose a speech recognition model of your own.')
+  }
+  if (!deps.configuredProviderIds.has(selection.provider)) {
+    return fail(
+      'This provider is not configured',
+      'Check the credentials in Model Provider settings, or choose another provider.'
+    )
+  }
+  return ok(0)
+}
+
 async function testParserSlot(deps: ModelRigTestDeps): Promise<SlotTestResult> {
   const type = effectiveParserType(deps.settings, deps.isDesktopLike ? 'local' : 'chatbox-ai')
   if (type === 'local') {
@@ -121,6 +151,13 @@ async function testParserSlot(deps: ModelRigTestDeps): Promise<SlotTestResult> {
         'Chatbox AI is not activated',
         'Activate Chatbox AI for cloud parsing, or switch to local parsing on desktop.'
       )
+    }
+    return ok(0)
+  }
+  if (type === 'deepseek') {
+    // A real check would bill a DeepSeek OCR request, so only the shared key is verified.
+    if (!deps.settings.providers?.[ModelProviderEnum.DeepSeek]?.apiKey?.trim()) {
+      return fail('DeepSeek API key is missing', 'Add a DeepSeek API key in DeepSeek model provider settings.')
     }
     return ok(0)
   }
@@ -144,6 +181,9 @@ async function testSearchSlot(deps: ModelRigTestDeps): Promise<SlotTestResult> {
   }
   if (provider === 'tavily' && !deps.settings.extension?.webSearch?.tavilyApiKey) {
     return fail('Tavily API key is missing', 'Add a Tavily API key in Web Search settings.')
+  }
+  if (provider === 'deepseek' && !resolveNativeWebSearchApiKey(deps.settings, provider).trim()) {
+    return fail('DeepSeek API key is missing', 'Add a DeepSeek API key in DeepSeek model provider settings.')
   }
   if (provider === 'bocha' && !deps.settings.extension?.webSearch?.bochaApiKey) {
     return fail('BoCha API key is missing', 'Add a BoCha API key in Web Search settings.')

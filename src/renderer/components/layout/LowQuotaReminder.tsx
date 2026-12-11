@@ -1,16 +1,18 @@
 import { Box, Button, Flex, Progress, Text } from '@mantine/core'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import { licenseDetailQueryOptions } from '@/packages/chatbox-account-queries'
 import {
   formatComputePointsRemainingRatio,
   getComputePointsRemainingRatio,
 } from '@/packages/chatbox-cli/compute-points'
-import { buildChatboxUrl, getLicenseDetailRealtime } from '@/packages/remote'
+import { buildChatboxUrl } from '@/packages/remote'
 import platform from '@/platform'
 import { useLanguage, useSettingsStore } from '@/stores/settingsStore'
 import { uiStore, useUIStore } from '@/stores/uiStore'
+import { isRendererCleanScreenshotMode } from '@/utils/dev-launch'
 
-const LOW_QUOTA_RATIO = 0.1
+const LOW_QUOTA_RATIO = 0.05
 
 /** Sidebar card for low license points when no expansion-pack points remain. */
 export function SidebarLowQuotaReminder() {
@@ -20,13 +22,15 @@ export function SidebarLowQuotaReminder() {
   const dismissedPeriod = useUIStore((state) => state.lowQuotaReminderDismissedPeriod)
 
   const { data: detail } = useQuery({
-    queryKey: ['sidebar-low-quota', licenseKey],
-    queryFn: async () => (await getLicenseDetailRealtime({ licenseKey: licenseKey ?? '' })).data,
-    enabled: !!licenseKey,
+    ...licenseDetailQueryOptions(licenseKey ?? ''),
+    select: (response) => response.data,
+    enabled: !!licenseKey && !isRendererCleanScreenshotMode(),
     staleTime: 30_000,
-    // Poll fast once points get close to the threshold so the bar moves while a reply is generating.
+    // Use the reminder threshold for frequent quota refreshes.
     refetchInterval: (query) =>
-      query.state.data && getComputePointsRemainingRatio(query.state.data) <= LOW_QUOTA_RATIO * 2 ? 30_000 : 5 * 60_000,
+      query.state.data?.data && getComputePointsRemainingRatio(query.state.data.data) <= LOW_QUOTA_RATIO
+        ? 30_000
+        : 8 * 60_000,
     refetchOnWindowFocus: 'always',
   })
 

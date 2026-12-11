@@ -1,8 +1,8 @@
-import type { Message, MessageFile, Session } from '@shared/types'
+import { SessionEventBus, SessionService, SessionWriteCoordinator } from '@chatbox/core/application/session'
 import { InMemorySessionRepository } from '@chatbox/core/testing'
-import { SessionService, SessionWriteCoordinator, SessionEventBus } from '@chatbox/core/application/session'
-import { collectSessionOwnership } from '@/adapters/session-ownership'
+import type { Message, MessageFile, Session } from '@shared/types'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { collectSessionOwnership } from '@/adapters/session-ownership'
 
 const { sessionsMock, ownershipMock, generationRuntimeMock, ragControllerMock, guardSessionActionMock } = vi.hoisted(
   () => ({
@@ -37,7 +37,7 @@ vi.mock('@/platform', () => ({
 vi.mock('./action-guard', () => ({ guardSessionAction: guardSessionActionMock }))
 vi.mock('@/adapters', () => ({ createModel: vi.fn() }))
 vi.mock('@/packages/context-management', () => ({ runCompactionWithUIState: vi.fn() }))
-vi.mock('@/packages/model-setting-utils', () => ({ getModelDisplayName: vi.fn() }))
+vi.mock('@/packages/model-setting-utils', () => ({ getMessageProviderName: vi.fn(), getModelDisplayName: vi.fn() }))
 vi.mock('@/packages/token', () => ({ estimateTokensFromMessages: () => 0 }))
 vi.mock('../sessionAttachmentRagIndexing', () => ({ ensureMessageFileSessionAttachment: vi.fn() }))
 vi.mock('../settingActions', () => ({ isPro: () => false, getRemoteConfig: vi.fn() }))

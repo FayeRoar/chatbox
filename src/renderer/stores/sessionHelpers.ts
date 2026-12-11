@@ -5,7 +5,7 @@ import {
   type ParsedAttachmentContent,
   type PickedAsset,
 } from '@chatbox/core/application/attachments'
-import { projectSessionMeta, SessionSearchService, type SessionSearchOptions } from '@chatbox/core/application/session'
+import { projectSessionMeta, type SessionSearchOptions, SessionSearchService } from '@chatbox/core/application/session'
 import { isActionAvailableInMode, resolveSessionMode } from '@chatbox/core/session/mode-policy'
 import { isSessionAttachmentRagSupportedFilePath, isSupportedFile, isTextFilePath } from '@shared/file-extensions'
 import {
@@ -13,27 +13,33 @@ import {
   EMPTY_ATTACHMENT_CONTENT_ERROR,
   NON_RECOVERABLE_LOCAL_PARSER_ERROR_CODES,
 } from '@shared/file-parse-errors'
-import type { SessionHeader, SessionMeta, SessionSettings, Settings } from '@shared/types'
+import { ChatboxAIAPIError } from '@shared/models/errors'
+import {
+  DEEPSEEK_OCR_MAX_FILE_SIZE,
+  getDeepSeekParserErrorCode,
+  isDeepSeekOcrFile,
+  recognizeDocumentWithDeepSeek,
+} from '@shared/services/deepseek-ocr'
+import { ModelProviderEnum, type SessionHeader, type SessionMeta, type SessionSettings } from '@shared/types'
 import type { DocumentParserConfig } from '@shared/types/settings'
 import { BrowserAttachmentAdapter } from '@/adapters/BrowserAttachmentAdapter'
 import { CapacitorAttachmentAdapter } from '@/adapters/CapacitorAttachmentAdapter'
 import { DesktopAttachmentAdapter } from '@/adapters/DesktopAttachmentAdapter'
 import { rendererApplication } from '@/app/renderer-application'
 import { getLogger } from '@/lib/utils'
-import { PREVIEW_LINES } from '@/packages/context-management/attachment-payload'
-import * as localParser from '@/packages/local-parser'
+import { PREVIEW_LINES } from '@shared/context/attachments'
 import { prepareLocalWorkAttachment } from '@/packages/mobile-work-mode/attachments'
 import * as remote from '@/packages/remote'
 import { estimateTokens } from '@/packages/token'
 import platform from '@/platform'
 import storage from '@/storage'
 import { nonSessionStorageKey } from '@/storage/non-session-key'
-import { StorageKeyGenerator } from '@/storage/StoreStorage'
 import { authInfoStore } from '@/stores/authInfoStore'
+import { getChatboxAIParserAccountError } from '@/utils/file-parse-error'
 import { reportError } from '@/utils/sentry'
 import * as defaults from '../../shared/defaults'
 import { SESSION_ATTACHMENT_RAG_LOG_PREFIX } from '../../shared/session-attachment-rag/logging'
-import { createMessage, type Message, SessionSettingsSchema, TOKEN_CACHE_KEYS } from '../../shared/types'
+import { createMessage, type Message, TOKEN_CACHE_KEYS } from '../../shared/types'
 import type { AttachmentPreparationResult, PreprocessedFile } from '../types/input-box'
 import { resolveChatboxLicenseDefaultModel } from './defaultChatModel'
 import { lastUsedModelStore } from './lastUsedModelStore'
@@ -51,12 +57,6 @@ export {
   SESSION_ATTACHMENT_RAG_REQUIRES_KNOWLEDGE_BASE_ERROR,
   SESSION_ATTACHMENT_RAG_REQUIRES_TOOL_USE_MODEL_ERROR,
 } from './sessionAttachmentRagErrors'
-
-/** Session meta repository access for maintenance/setup flows (initializes the service first). */
-export async function getMetaStorage() {
-  await rendererApplication.sessions.initialize()
-  return rendererApplication.sessions.repository.meta
-}
 
 const log = getLogger('session-helpers')
 const FILE_STORAGE_QUOTA_EXCEEDED_ERROR = 'file_storage_quota_exceeded'
@@ -99,6 +99,9 @@ class FilePreprocessFailure extends Error {
 const EXPECTED_FILE_PREPROCESS_ERROR_CODES = new Set([
   'chatbox_ai_parser_failed',
   CHATBOX_AI_PARSER_LICENSE_KEY_REQUIRED_ERROR,
+  'deepseek_insufficient_balance',
+  'deepseek_parser_api_key_required',
+  'deepseek_parser_file_too_large',
   'document_parser_not_configured',
   EMPTY_ATTACHMENT_CONTENT_ERROR,
   'license_key_required',
@@ -204,7 +207,7 @@ function normalizeFilePreprocessFailure(error: unknown, stage: FilePreprocessSta
   }
 
   const errorCode = error instanceof Error ? error.message : ''
-  if (EXPECTED_FILE_PREPROCESS_ERROR_CODES.has(errorCode)) return undefined
+  if (EXPECTED_FILE_PREPROCESS_ERROR_CODES.has(errorCode) || getChatboxAIParserAccountError(errorCode)) return undefined
   return new FilePreprocessFailure(FILE_PREPROCESS_FAILED_ERROR, stage, error)
 }
 
@@ -383,6 +386,9 @@ async function fallbackToChatboxAIParser(
     if (isStorageQuotaError(error)) {
       throw new FilePreprocessFailure(FILE_STORAGE_QUOTA_EXCEEDED_ERROR, 'cloud_parse', error)
     }
+    if (error instanceof ChatboxAIAPIError && getChatboxAIParserAccountError(error.detail.name)) {
+      throw new Error(error.detail.name)
+    }
     if (
       error instanceof Error &&
       (error.message === EMPTY_ATTACHMENT_CONTENT_ERROR ||
@@ -503,6 +509,41 @@ async function parseFileWithMineruService(file: File, apiToken: string): Promise
   return { content: result.content, tokenCountMap: {}, parserType: 'mineru' }
 }
 
+/**
+ * Parse file using DeepSeek OCR, authenticated with the DeepSeek model provider API key
+ */
+async function parseFileWithDeepSeek(file: File): Promise<ParsedAttachmentContent> {
+  const apiKey = settingsStore.getState().providers?.[ModelProviderEnum.DeepSeek]?.apiKey?.trim()
+  if (!apiKey) {
+    throw new Error('deepseek_parser_api_key_required')
+  }
+  if (file.size > DEEPSEEK_OCR_MAX_FILE_SIZE) {
+    throw new Error('deepseek_parser_file_too_large')
+  }
+  let result: Awaited<ReturnType<typeof recognizeDocumentWithDeepSeek>>
+  try {
+    result = await recognizeDocumentWithDeepSeek({
+      apiKey,
+      fileName: file.name,
+      mimeType: file.type,
+      data: new Uint8Array(await file.arrayBuffer()),
+      fetch: (url, init) => fetch(url, init),
+    })
+  } catch (error) {
+    log.error(`DeepSeek parsing failed for "${file.name}":`, error)
+    throw new Error(getDeepSeekParserErrorCode(error))
+  }
+  if (result.truncatedPages.length > 0) {
+    log.warn(
+      `DeepSeek OCR output was cut off for "${file.name}" on page(s) ${result.truncatedPages.map((index) => index + 1).join(', ')}`
+    )
+  }
+  if (!hasParsedText(result.text)) {
+    throw new Error(EMPTY_ATTACHMENT_CONTENT_ERROR)
+  }
+  return { content: result.text, tokenCountMap: {}, parserType: 'deepseek' }
+}
+
 function createPickedAssetAdapter(): BrowserAttachmentAdapter {
   if (platform.type === 'mobile') {
     return new CapacitorAttachmentAdapter()
@@ -572,6 +613,9 @@ async function parsePickedAsset(
         throw new Error('third_party_parser_failed')
       }
     }
+    case 'deepseek':
+      // DeepSeek OCR reads PDF, Word, PowerPoint and images; other formats keep the local parser.
+      return isDeepSeekOcrFile(asset.name) ? parseFileWithDeepSeek(file) : parseFileWithLocalFallback(file)
     default:
       throw new Error('document_parser_not_configured')
   }
@@ -748,132 +792,6 @@ async function prepareFileAttachmentAccepted(
 }
 
 /**
- * 预处理链接以获取内容
- * @param url 链接地址
- * @param settings 会话设置
- * @returns 预处理后的链接信息
- */
-export function preprocessLink(url: string, settings: SessionSettings) {
-  return preprocessLinkAccepted(url, settings)
-}
-
-async function preprocessLinkAccepted(
-  url: string,
-  _settings: SessionSettings
-): Promise<{
-  url: string
-  title: string
-  content: string
-  storageKey: string
-  tokenCountMap?: Record<string, number>
-  lineCount?: number
-  byteLength?: number
-  error?: string
-}> {
-  try {
-    const isPro = settingActions.isPro()
-    const uniqKey = StorageKeyGenerator.linkUniqKey(url)
-
-    // 检查是否已经处理过这个链接
-    const existingContent = await storage.getBlob(uniqKey).catch(() => null)
-    if (existingContent) {
-      // 如果已经有内容，尝试从内容中提取标题
-      const titleMatch = existingContent.match(/<title[^>]*>([^<]+)<\/title>/i)
-      const title = titleMatch ? titleMatch[1] : url.replace(/^https?:\/\//, '')
-
-      // Get existing token map or create new one
-      const existingTokenMap: Record<string, number> = (await storage.getItem(`${uniqKey}_tokenMap`, {})) as Record<
-        string,
-        number
-      >
-
-      const { lineCount, byteLength, tokenCountMap } = computePreviewMetadata(existingContent, existingTokenMap)
-
-      await storage.setItem(nonSessionStorageKey(`${uniqKey}_tokenMap`), tokenCountMap)
-
-      return {
-        url,
-        title,
-        content: existingContent,
-        storageKey: uniqKey,
-        tokenCountMap,
-        lineCount,
-        byteLength,
-      }
-    }
-
-    if (isPro) {
-      // ChatboxAI 方案：使用远程解析
-      const licenseKey = settingActions.getLicenseKey()
-      const parsed = await remote.parseUserLinkPro({ licenseKey: licenseKey || '', url })
-
-      // 获取解析后的内容
-      const content = (await storage.getBlob(parsed.storageKey).catch(() => '')) || ''
-
-      // 将内容存储到唯一键下
-      if (content) {
-        await storage.setBlob(uniqKey, content)
-      }
-
-      // Calculate token counts including preview metadata
-      const { lineCount, byteLength, tokenCountMap } = content
-        ? computePreviewMetadata(content)
-        : { lineCount: undefined, byteLength: undefined, tokenCountMap: {} }
-
-      // Store token map for future use
-      if (content) {
-        await storage.setItem(nonSessionStorageKey(`${uniqKey}_tokenMap`), tokenCountMap)
-      }
-
-      return {
-        url,
-        title: parsed.title,
-        content,
-        storageKey: uniqKey,
-        tokenCountMap,
-        lineCount,
-        byteLength,
-      }
-    } else {
-      // 本地方案：解析链接内容
-      const { key, title } = await localParser.parseUrl(url)
-      const content = (await storage.getBlob(key).catch(() => '')) || ''
-
-      // 将内容存储到唯一键下
-      if (content) {
-        await storage.setBlob(uniqKey, content)
-      }
-
-      const { lineCount, byteLength, tokenCountMap } = content
-        ? computePreviewMetadata(content)
-        : { lineCount: undefined, byteLength: undefined, tokenCountMap: {} }
-
-      if (content) {
-        await storage.setItem(nonSessionStorageKey(`${uniqKey}_tokenMap`), tokenCountMap)
-      }
-
-      return {
-        url,
-        title,
-        content,
-        storageKey: uniqKey,
-        tokenCountMap,
-        lineCount,
-        byteLength,
-      }
-    }
-  } catch (error) {
-    return {
-      url,
-      title: url.replace(/^https?:\/\//, ''),
-      content: '',
-      storageKey: '',
-      error: error instanceof Error ? error.message : 'Unknown error',
-    }
-  }
-}
-
-/**
  * 构建用户消息，只包含元数据不包含内容
  * @param text 消息文本
  * @param pictureKeys 图片存储键列表
@@ -956,28 +874,6 @@ export function constructUserMessage(
   }
 
   return msg
-}
-
-export function mergeSettings(
-  globalSettings: Settings,
-  sessionSetting?: SessionSettings,
-  sessionType?: 'picture' | 'chat' | 'guide'
-): SessionSettings {
-  if (!sessionSetting) {
-    return SessionSettingsSchema.parse(globalSettings)
-  }
-  return SessionSettingsSchema.parse({
-    ...globalSettings,
-    ...(sessionType === 'picture'
-      ? {
-          imageGenerateNum: defaults.pictureSessionSettings().imageGenerateNum,
-          dalleStyle: defaults.pictureSessionSettings().dalleStyle,
-        }
-      : {
-          maxContextMessageCount: defaults.chatSessionSettings().maxContextMessageCount,
-        }),
-    ...sessionSetting,
-  })
 }
 
 export function initEmptyChatSession(): Omit<SessionHeader, 'id'> & { messages: Message[] } {

@@ -1,3 +1,4 @@
+import { UNSUPPORTED_SYSTEM_SPEECH } from '@chatbox/core/domain/settings'
 import type { Settings } from '@shared/types'
 import { ModelProviderEnum } from '@shared/types'
 import { describe, expect, test } from 'vitest'
@@ -104,8 +105,9 @@ describe('model rig slot settings', () => {
   test('unset parser type follows the platform default', () => {
     expect(effectiveParserType(settings(), 'chatbox-ai')).toBe('chatbox-ai')
     expect(effectiveParserType(settings(), 'local')).toBe('local')
-    expect(customParserTypes({ isDesktopLike: false, isMobile: false })).toEqual([])
-    expect(customParserTypes({ isDesktopLike: true, isMobile: false })).toEqual(['local', 'mineru'])
+    expect(customParserTypes({ isDesktopLike: false, isMobile: false })).toEqual(['deepseek'])
+    expect(customParserTypes({ isDesktopLike: false, isMobile: true })).toEqual(['local', 'deepseek'])
+    expect(customParserTypes({ isDesktopLike: true, isMobile: false })).toEqual(['local', 'mineru', 'deepseek'])
   })
 
   test('image preset follows a missing or Chatbox last-used picture model', () => {
@@ -129,13 +131,14 @@ describe('model rig slot settings', () => {
       ocrModel: undefined,
       defaultEmbeddingModel: undefined,
       defaultRerankModel: undefined,
+      voiceInputModel: undefined,
     })
     expect(applyAllPresetsExtension(current).webSearch.provider).toBe('build-in')
     expect(applyAllPresetsExtension(current).documentParser?.type).toBe('chatbox-ai')
     expect(applyAllPresetsExtension(current).webSearch.tavilyApiKey).toBe('secret')
   })
 
-  test('coming-soon slots stay off the Chatbox preset', () => {
+  test('slots without a Chatbox preset stay off', () => {
     expect(isSlotPresetOn('asr', settings())).toBe(false)
     expect(isSlotPresetOn('tts', settings())).toBe(false)
   })
@@ -156,6 +159,7 @@ describe('model rig slot tests', () => {
       pingChat: async () => undefined,
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(result.status).toBe('fail')
     expect(result.error).toMatch(/not available/i)
@@ -170,6 +174,7 @@ describe('model rig slot tests', () => {
       pingChat: () => Promise.reject(new Error('should not ping')),
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(result).toEqual({ status: 'ok', latencyMs: 0 })
   })
@@ -183,6 +188,7 @@ describe('model rig slot tests', () => {
       pingChat: () => Promise.reject(new Error('should not ping')),
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(result).toEqual({ status: 'ok', latencyMs: 0 })
   })
@@ -200,6 +206,7 @@ describe('model rig slot tests', () => {
       },
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(result.status).toBe('ok')
     expect(pinged).toEqual(['openai/gpt-4.1'])
@@ -214,6 +221,7 @@ describe('model rig slot tests', () => {
       pingChat: async () => undefined,
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(result.status).toBe('fail')
     expect(result.error).toMatch(/not activated/i)
@@ -230,8 +238,38 @@ describe('model rig slot tests', () => {
       pingChat: () => Promise.reject(new Error('should not ping')),
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(result).toEqual({ status: 'ok', latencyMs: 0 })
+  })
+})
+
+describe('DeepSeek document parser', () => {
+  function parserDeps(apiKey: string) {
+    return {
+      settings: settings({
+        extension: { webSearch: { provider: 'build-in' }, documentParser: { type: 'deepseek' } },
+        providers: { [ModelProviderEnum.DeepSeek]: { apiKey } },
+      }),
+      configuredProviderIds: new Set<string>(),
+      hasLicense: false,
+      isDesktopLike: true,
+      pingChat: () => Promise.reject(new Error('should not ping')),
+      testMineru: () => Promise.reject(new Error('should not test MinerU')),
+      searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
+    }
+  }
+
+  test('requires the DeepSeek model provider key', async () => {
+    const result = await runSlotTest('parser', parserDeps(' '))
+    expect(result.status).toBe('fail')
+    expect(result.error).toBe('DeepSeek API key is missing')
+    expect(result.fix).toBe('Add a DeepSeek API key in DeepSeek model provider settings.')
+  })
+
+  test('passes with the DeepSeek key without a billed request', async () => {
+    expect(await runSlotTest('parser', parserDeps('ds-key'))).toEqual({ status: 'ok', latencyMs: 0 })
   })
 })
 
@@ -253,6 +291,7 @@ describe('model configuration availability', () => {
         pingChat: async () => undefined,
         testMineru: async () => true,
         searchWeb: async () => undefined,
+        getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
       }
       expect((await runSlotTest(slotId, deps)).status).toBe('fail')
       deps.configuredProviderIds.add('openai')
@@ -278,7 +317,42 @@ describe('helper model connections', () => {
       },
       testMineru: async () => true,
       searchWeb: async () => undefined,
+      getSystemSpeechStatus: async () => UNSUPPORTED_SYSTEM_SPEECH,
     })
     expect(pinged).toEqual(expected)
+  })
+})
+
+describe('voice input configuration', () => {
+  const available = {
+    engine: 'speech-transcriber' as const,
+    available: true,
+    localeSupported: true,
+    assetsInstalled: true,
+  }
+  const deps = (overrides: Partial<Settings>, status = UNSUPPORTED_SYSTEM_SPEECH) => ({
+    settings: settings(overrides),
+    configuredProviderIds: new Set<string>(['fish-audio']),
+    hasLicense: false,
+    isDesktopLike: true,
+    pingChat: async () => undefined,
+    testMineru: async () => true,
+    searchWeb: async () => undefined,
+    getSystemSpeechStatus: async () => status,
+  })
+
+  test('automatic mode needs on-device recognition', async () => {
+    expect((await runSlotTest('asr', deps({}))).status).toBe('fail')
+    expect((await runSlotTest('asr', deps({}, available))).status).toBe('ok')
+  })
+
+  test('a chosen cloud engine needs its account or provider', async () => {
+    const chatbox = deps({ voiceInputModel: { provider: 'chatbox-ai', model: 'chatbox-asr-1' } })
+    expect((await runSlotTest('asr', chatbox)).status).toBe('fail')
+    expect((await runSlotTest('asr', { ...chatbox, hasLicense: true })).status).toBe('ok')
+    const fish = deps({ voiceInputModel: { provider: 'fish-audio', model: 'fish-audio/transcribe-1' } })
+    expect((await runSlotTest('asr', fish)).status).toBe('ok')
+    const groq = deps({ voiceInputModel: { provider: 'groq', model: 'whisper-large-v3-turbo' } })
+    expect((await runSlotTest('asr', groq)).status).toBe('fail')
   })
 })

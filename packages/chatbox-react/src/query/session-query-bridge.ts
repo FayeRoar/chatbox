@@ -7,15 +7,15 @@ import type {
   SessionMetaRecord,
   Updater,
 } from '@chatbox/core'
-import type { SessionCommandDelta, SessionHeaderRead } from '@chatbox/core/ports'
+import type { SessionBranchPageRequest, SessionCommandDelta, SessionHeaderRead } from '@chatbox/core/ports'
 import { getSessionListGroupRank, sortSessionRecords, uniqueSessionRecords } from '@chatbox/core/utils/session-sort'
-import { type InfiniteData, type QueryClient } from '@tanstack/react-query'
+import type { InfiniteData, QueryClient } from '@tanstack/react-query'
 import { QueryKeys } from './query-keys'
 import {
   createSessionQueryDefinitions,
+  type SessionMessageQueryRead,
   type SessionQueryDefinitions,
   type SessionQuerySource,
-  type SessionMessageQueryRead,
 } from './session-query-options'
 import type { SessionTranscriptWindowController } from './session-transcript-window'
 
@@ -93,6 +93,11 @@ export class SessionQueryBridge {
       controllers.delete(controller)
       if (!controllers.size) this.windows.delete(sessionId)
     }
+  }
+
+  branchPageRequest(sessionId: string): SessionBranchPageRequest | undefined {
+    const [controller] = this.windows.get(sessionId) ?? []
+    return controller?.branchPageRequest()
   }
 
   subscribeCommits(sessionId: string, listener: (delta: SessionCommandDelta) => void): () => void {
@@ -197,6 +202,7 @@ export class SessionQueryBridge {
       for (const controller of this.windows.get(sessionId) ?? [])
         removedThreads.push(...controller.getSnapshot().threads.map((thread) => thread.threadId))
     for (const controller of this.windows.get(sessionId) ?? []) {
+      controller.observeCommit(delta)
       if ((controller.getSnapshot().revision ?? 0) > revision) continue
       if (
         ranges.messages.delete.length &&
@@ -208,7 +214,7 @@ export class SessionQueryBridge {
         if (controller.applyRemovals(delta)) {
           const readBranch = this.source.readSessionBranchMessagesPage
           if (readBranch) await controller.completeRemovals((request) => readBranch.call(this.source, request))
-        } else controller.rejectRemovalProjection()
+        } else controller.rejectRemovalProjection(ranges.messages.delete)
         continue
       }
       if (
@@ -218,6 +224,7 @@ export class SessionQueryBridge {
       )
         continue
       if (controller.applyThreadCommit(delta)) continue
+      if (controller.applyCompaction(delta)) continue
       controller.updateMetadata(
         delta.diff.messageMetadataUpsert ?? [],
         delta.diff.threads.upsert,
@@ -245,6 +252,7 @@ export class SessionQueryBridge {
             ...delta,
             previousRevision: delta.previousRevision,
             sharedPrefixEnd: navigation.sharedPrefixEnd,
+            branchMode: navigation.mode,
             ...(navigation.firstMessageId ? { origin: { messageId: navigation.firstMessageId } } : { cursor }),
           })
         } else
@@ -252,7 +260,8 @@ export class SessionQueryBridge {
             navigation.firstMessageId
               ? { messageId: navigation.firstMessageId }
               : { threadId: navigation.sharedPrefixEnd.threadId, edge: 'tail' },
-            revision
+            revision,
+            navigation.mode
           )
       } else if (
         structural ||

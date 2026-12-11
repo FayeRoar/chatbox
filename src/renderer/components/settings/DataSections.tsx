@@ -7,6 +7,7 @@ import { rendererApplication } from '@/app/renderer-application'
 import { SettingRow } from '@/components/settings/SettingsLayout'
 import platform from '@/platform'
 import { BackupControls } from './BackupControls'
+import { DeepSeekImportControls } from './DeepSeekImportControls'
 
 export function DataRecoveryRow() {
   const { t } = useTranslation()
@@ -36,7 +37,7 @@ export function DataRecoveryRow() {
 
   return (
     <SettingRow
-      id="recover-sessions"
+      settingId="recover-sessions"
       label={t('Recover Conversation List')}
       description={t(
         'If conversations are missing from the list, use this feature to scan and recover them from storage'
@@ -83,7 +84,12 @@ export function DataRecoveryRow() {
 }
 
 export function BackupRestoreSections() {
-  return <BackupControls />
+  return (
+    <>
+      <BackupControls />
+      <DeepSeekImportControls />
+    </>
+  )
 }
 
 export function DiagnosticLogsRow() {
@@ -127,7 +133,7 @@ export function DiagnosticLogsRow() {
 
   return (
     <SettingRow
-      id="diagnostic-logs"
+      settingId="diagnostic-logs"
       label={t('Diagnostic Logs')}
       description={t(
         'Export application logs for troubleshooting. These logs may be requested by support to help diagnose issues.'

@@ -1,5 +1,6 @@
 import { app, type BrowserWindow, Menu, type MenuItemConstructorOptions, shell } from 'electron'
 import { BRAND_NAME, SUPPORT_URL, isPlaceholderUrl } from '../shared/brand'
+import { isDebugBuild } from './build-flags'
 import Locale from './locales'
 
 interface DarwinMenuItemConstructorOptions extends MenuItemConstructorOptions {
@@ -57,7 +58,7 @@ export default class MenuBuilder {
           click: () => this.mainWindow.webContents.replaceMisspelling(suggestion),
         })
       }
-      if (process.env.NODE_ENV === 'development' || process.env.DEBUG_PROD === 'true') {
+      if (isDebugBuild()) {
         items.push({
           label: 'Inspect element',
           click: () => {
@@ -230,8 +231,7 @@ export default class MenuBuilder {
       ],
     }
 
-    const subMenuView =
-      process.env.NODE_ENV === 'development' || process.env.DEBUG_PROD === 'true' ? subMenuViewDev : subMenuViewProd
+    const subMenuView = isDebugBuild() ? subMenuViewDev : subMenuViewProd
 
     return [subMenuAbout, subMenuEdit, subMenuView, subMenuWindow, subMenuHelp]
   }
@@ -256,40 +256,32 @@ export default class MenuBuilder {
       },
       {
         label: '&View',
-        submenu:
-          process.env.NODE_ENV === 'development' || process.env.DEBUG_PROD === 'true'
-            ? [
-                {
-                  label: '&Reload',
-                  accelerator: 'Ctrl+R',
-                  click: () => {
-                    this.mainWindow.webContents.reload()
-                  },
+        submenu: isDebugBuild()
+          ? [
+              {
+                label: '&Reload',
+                accelerator: 'Ctrl+R',
+                click: () => {
+                  this.mainWindow.webContents.reload()
                 },
-                {
-                  label: 'Toggle &Full Screen',
-                  accelerator: 'F11',
-                  click: () => {
-                    this.mainWindow.setFullScreen(!this.mainWindow.isFullScreen())
-                  },
+              },
+              {
+                label: 'Toggle &Full Screen',
+                accelerator: 'F11',
+                click: () => {
+                  this.mainWindow.setFullScreen(!this.mainWindow.isFullScreen())
                 },
-                // {
-                //   label: 'Toggle &Developer Tools',
-                //   accelerator: 'Alt+Ctrl+I',
-                //   click: () => {
-                //     this.mainWindow.webContents.toggleDevTools();
-                //   },
-                // },
-              ]
-            : [
-                {
-                  label: 'Toggle &Full Screen',
-                  accelerator: 'F11',
-                  click: () => {
-                    this.mainWindow.setFullScreen(!this.mainWindow.isFullScreen())
-                  },
+              },
+            ]
+          : [
+              {
+                label: 'Toggle &Full Screen',
+                accelerator: 'F11',
+                click: () => {
+                  this.mainWindow.setFullScreen(!this.mainWindow.isFullScreen())
                 },
-              ],
+              },
+            ],
       },
       {
         label: 'Help',

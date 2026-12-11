@@ -1,3 +1,4 @@
+import { attachToolOutputBudget, DEFAULT_TOOL_OUTPUT_BUDGET } from '@chatbox/core/generation/tool-output-budget'
 import {
   DEFAULT_REQUEST_TIMEOUT_MSEC,
   type JSONRPCMessage,
@@ -1074,7 +1075,7 @@ describe('mobile MCP lifecycle', () => {
     vi.unstubAllGlobals()
   })
 
-  it('rejects colliding tool names instead of replacing an enabled server tool', async () => {
+  it('keeps both servers when their tool names collide and names each by its server id', async () => {
     const configs = ['collision-a', 'collision-b'].map((id) => ({
       id,
       name: 'Same Name',
@@ -1083,16 +1084,117 @@ describe('mobile MCP lifecycle', () => {
     }))
     for (const config of configs) {
       const instance = new MCPServer(config, { mobile: true })
-      vi.spyOn(instance, 'getAvailableTools').mockReturnValue({ echo: { inputSchema: jsonSchema({ type: 'object' }) } })
+      vi.spyOn(instance, 'getAvailableTools').mockReturnValue({
+        echo: { description: 'Echo the input.', inputSchema: jsonSchema({ type: 'object' }) },
+      })
       mcpController.servers.set(config.id, { config, instance })
     }
     try {
-      expect(() => mcpController.getAvailableTools(new Set(configs.map(({ id }) => id)))).toThrow(
-        'MCP tool name collision: mcp__same_name__echo'
-      )
+      const tools = mcpController.getAvailableTools(new Set(configs.map(({ id }) => id)))
+      const names = Object.keys(tools)
+      expect(names).toHaveLength(2)
+      for (const name of names) {
+        expect(name).toMatch(/^mcp__same_name__echo_[0-9a-z]{6}$/)
+        expect(tools[name].description).toBe('[MCP server: Same Name] Echo the input.')
+      }
       expect(Object.keys(mcpController.getAvailableTools(new Set(['collision-a'])))).toEqual(['mcp__same_name__echo'])
     } finally {
       await Promise.all(configs.map(({ id }) => mcpController.stopServer(id)))
+    }
+  })
+
+  it('shortens the text of a result to the call budget and keeps its images', async () => {
+    const config = {
+      id: 'budget',
+      name: 'Docs',
+      enabled: true,
+      transport: { type: 'http' as const, url: 'https://native.example/mcp' },
+    }
+    const instance = new MCPServer(config, { mobile: true })
+    const image = { type: 'image', data: 'aW1n', mimeType: 'image/png' }
+    const execute = vi.fn().mockResolvedValue({
+      content: [{ type: 'text', text: 'a'.repeat(600) }, image, { type: 'text', text: 'b'.repeat(600) }],
+      isError: false,
+    })
+    vi.spyOn(instance, 'getAvailableTools').mockReturnValue({
+      fetch: { inputSchema: jsonSchema({ type: 'object' }), execute },
+    })
+    instance.status = { state: 'running' }
+    mcpController.servers.set(config.id, { config, instance })
+    try {
+      const tool = mcpController.getAvailableTools(new Set([config.id])).mcp__docs__fetch
+      const budget = { ...DEFAULT_TOOL_OUTPUT_BUDGET, maxChars: 1_000 }
+
+      const result = await tool.execute?.(
+        {},
+        attachToolOutputBudget({ toolCallId: 'call', messages: [] }, budget) as never
+      )
+
+      expect(result).toEqual({
+        content: [
+          { type: 'text', text: 'a'.repeat(600) },
+          image,
+          { type: 'text', text: 'b'.repeat(399) },
+          {
+            type: 'text',
+            text: '[Output limit reached: showing the first 1000 of 1201 characters of text; 201 characters were omitted. This tool returns its result in one piece, so call it again with arguments that select less, such as a narrower query or its paging options if it has them.]',
+          },
+        ],
+        isError: false,
+      })
+    } finally {
+      await mcpController.stopServer(config.id)
+    }
+  })
+
+  const resource = { type: 'resource', resource: { uri: 'file:///a.txt', text: 'a'.repeat(1_500) } }
+  const escapedResource = { type: 'resource', resource: { uri: 'file:///a.txt', text: '\n"'.repeat(400) } }
+  const audio = { type: 'audio', data: 'A'.repeat(5_000), mimeType: 'audio/wav' }
+  it.each([
+    ['an embedded resource', { content: [resource] }, JSON.stringify(resource)],
+    ['an escape-heavy embedded resource', { content: [escapedResource] }, JSON.stringify(escapedResource)],
+    ['an audio part', { content: [audio] }, JSON.stringify(audio)],
+    [
+      'structured content only',
+      { content: [], structuredContent: { text: 'a'.repeat(1_500) } },
+      JSON.stringify({ text: 'a'.repeat(1_500) }),
+    ],
+  ])('shortens the model text of %s to the call budget', async (_label, output, modelText) => {
+    const length = modelText.length
+    const content = [{ type: 'text', text: modelText.slice(0, 1_000) }]
+    const config = {
+      id: 'budget',
+      name: 'Docs',
+      enabled: true,
+      transport: { type: 'http' as const, url: 'https://native.example/mcp' },
+    }
+    const instance = new MCPServer(config, { mobile: true })
+    vi.spyOn(instance, 'getAvailableTools').mockReturnValue({
+      fetch: { inputSchema: jsonSchema({ type: 'object' }), execute: vi.fn().mockResolvedValue(output) },
+    })
+    instance.status = { state: 'running' }
+    mcpController.servers.set(config.id, { config, instance })
+    try {
+      const tool = mcpController.getAvailableTools(new Set([config.id])).mcp__docs__fetch
+      const budget = { ...DEFAULT_TOOL_OUTPUT_BUDGET, maxChars: 1_000 }
+
+      const result = await tool.execute?.(
+        {},
+        attachToolOutputBudget({ toolCallId: 'call', messages: [] }, budget) as never
+      )
+
+      expect(result).toEqual({
+        ...output,
+        content: [
+          ...content,
+          {
+            type: 'text',
+            text: `[Output limit reached: showing the first 1000 of ${length} characters of text; ${length - 1_000} characters were omitted. This tool returns its result in one piece, so call it again with arguments that select less, such as a narrower query or its paging options if it has them.]`,
+          },
+        ],
+      })
+    } finally {
+      await mcpController.stopServer(config.id)
     }
   })
 
